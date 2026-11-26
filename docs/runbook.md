@@ -23,6 +23,8 @@ VPN_SUBSYSTEM.md P.6/P.7).
 - [`runbook/portability.md`](runbook/portability.md) — переносимость dotfiles на не-Nix системы:
   процедура и журнал проверки A15 (R9.5), исключения
 - [`runbook/ai.md`](runbook/ai.md) — ML и агенты: см. раздел ниже
+- [`runbook/acceptance.md`](runbook/acceptance.md) — итоговая приёмка G9 (R9.9): журнал A1–A19, VPN-A, AI-A, C1…C13,
+  находки и что выполнить вручную
 
 ## ML и агенты (AI-OPS-5)
 

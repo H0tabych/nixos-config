@@ -30,6 +30,7 @@
 - [`runbook/recovery.md`](runbook/recovery.md) — восстановление: откат, снимки, переустановка с нуля
 - [`runbook/keys.md`](runbook/keys.md) — замена и ротация ключей sops
 - [`runbook/storage.md`](runbook/storage.md), [`runbook/tunnel.md`](runbook/tunnel.md), [`runbook/ai.md`](runbook/ai.md), [`runbook/design-system.md`](runbook/design-system.md), [`runbook/portability.md`](runbook/portability.md) — по подсистемам
+- [`runbook/acceptance.md`](runbook/acceptance.md) — итоговая приёмка G9 (R9.9): журнал критериев, находки, ручные проверки
 
 ## Установка
 
