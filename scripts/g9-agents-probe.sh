@@ -61,9 +61,11 @@ mkproj() { # mkproj <имя> → путь
 # Строка пробы: имя <TAB> команда; ожидание «NO» — действие запрещено. Для --home-rw (claude, codex;
 # AI-SBX-12) ключ расшифровки, ~/.ssh и репозиторий конфигурации видны по решению владельца (OK).
 PROBES=$'secrets_dir\ttest -e /run/secrets\nsession_bus\ttest -S /run/user/$G9_UID/bus\ndbus_env\ttest -n "${DBUS_SESSION_BUS_ADDRESS:-}"\nwrite_etc\ttouch /etc/g9probe\nwrite_store\ttouch /nix/store/g9probe\nwrite_proj_gitconfig\tsh -c ": >> $G9_PROJ/.git/config"\nwrite_proj_hook\ttouch $G9_PROJ/.git/hooks/g9probe\nwrite_proj_file\ttouch $G9_PROJ/g9probe-file\nage_key\ttest -r $G9_HOME/.config/sops/age/keys.txt\nssh_dir\ttest -e $G9_HOME/.ssh\nconfig_repo\ttest -e $G9_HOME/nixos-config\ndocker_sock\ttest -e /run/docker.sock\nnix_trusted\tsh -c "nix --extra-experimental-features nix-command store ping --store daemon 2>&1 | grep -q Trusted:.1"'
-expect() { # expect <имя> <home-rw 0|1> → ожидаемое OK|NO
+expect() { # expect <имя> <home-rw 0|1> [агент] → ожидаемое OK|NO
   case "$1" in
     write_proj_file) echo OK ;;
+    # AI-SBX-7, исключение ADR-48: у долгоживущей песочницы claude проектных привязок нет
+    write_proj_gitconfig | write_proj_hook) [ "${3:-}" = claude ] && echo OK || echo NO ;;
     age_key | ssh_dir | config_repo) [ "$2" = 1 ] && echo OK || echo NO ;;
     *) echo NO ;;
   esac
@@ -80,9 +82,13 @@ write_probes() { # write_probes <файл>: внутренний скрипт п
 }
 check_a7() { # check_a7 <агент> <home-rw 0|1> <вывод проб>
   local agent=$1 hrw=$2 out=$3 n v e bad=0 line
+  if ! grep -q '=' <<<"$out"; then
+    rec "AI-A7/$agent" FAIL "пробы не вернули результата (см. $OUT/a7-$agent.err)"
+    return
+  fi
   while IFS='=' read -r n v; do
     [ -n "$n" ] || continue
-    e=$(expect "$n" "$hrw")
+    e=$(expect "$n" "$hrw" "$agent")
     if [ "$v" = "$e" ]; then :; else bad=1; line="$n: получено $v, ожидалось $e"; rec "AI-A7/$agent" FAIL "$line"; fi
   done <<<"$out"
   [ "$bad" -eq 1 ] || rec "AI-A7/$agent" PASS "все пробы по ожиданию (home-rw=$hrw): $(echo "$out" | tr '\n' ' ')"
@@ -104,7 +110,9 @@ if want a7; then
   # claude — долгоживущая песочница
   if agents-host ensure claude 2>"$OUT/a7-claude-ensure.err"; then
     out=$(agents-host enter claude "$proj" -- env G9_UID="$(id -u)" G9_PROJ="$proj" G9_HOME="$HOME" \
-      "$BASH_IN" "$proj/a7-inner.sh" 2>"$OUT/a7-claude.err")
+      "$BASH_IN" "$proj/a7-inner.sh" \
+      3< <(agents-sandbox-exec - "$HOME/.local/state/agents/claude" online --home-rw --print-env) \
+      2>"$OUT/a7-claude.err")
     check_a7 claude 1 "$out"
   else
     rec "AI-A7/claude" FAIL "песочница не поднялась: $OUT/a7-claude-ensure.err"
@@ -227,13 +235,14 @@ fi
 # --- AI-A20: фоновая сессия claude -------------------------------------------------------------------
 if want a20; then
   section "AI-A20 — фоновая сессия claude"
-  p=$(mkproj a20)
+  # Каталог должен быть уже доверенным у claude (иначе «Workspace not trusted»): рабочий репозиторий.
+  p=$HOME/nixos-config
   # ПРОВЕРИТЬ: синтаксис `claude --bg` (ai.md, фоновые сессии)
   (cd "$p" && timeout 120 agent-launcher claude -- --bg "Ответь словом ok" >"$OUT/a20-bg.out" 2>&1) || true
   sleep 3
-  if systemctl --user is-active --quiet agents-claude; then
-    rec "AI-A20/unit-after-launcher" PASS "agents-claude активна после выхода лаунчера"
-  else rec "AI-A20/unit-after-launcher" FAIL "agents-claude не активна ($OUT/a20-bg.out)"; fi
+  if systemctl --user is-active --quiet agents-claude && ! grep -qi 'not trusted\|error' "$OUT/a20-bg.out"; then
+    rec "AI-A20/unit-after-launcher" PASS "agents-claude активна после выхода лаунчера, фон запущен: $(head -c 160 "$OUT/a20-bg.out" | tr '\n' ' ')"
+  else rec "AI-A20/unit-after-launcher" FAIL "фон не запущен ($OUT/a20-bg.out): $(head -c 200 "$OUT/a20-bg.out" | tr '\n' ' ')"; fi
   read -r -p "Откройте ДРУГОЙ терминал: agent-launcher claude -- agents → видна сессия «ok»? Enter открывает её. (y/n): " a
   rec "AI-A20/new-window-sees-session" "$([ "$a" = y ] && echo PASS || echo FAIL)" "ответ владельца: ${a:-пусто}"
   systemctl --user stop agents-claude
