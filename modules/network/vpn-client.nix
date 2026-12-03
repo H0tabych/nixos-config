@@ -39,7 +39,30 @@ in
       };
 
       services.openvpn.servers.corporate = {
-        config = "config ${assetsFile "vpn-client/${config.my.host.name}.ovpn"}";
+        # Профиль — файл компании как есть; поверх него две директивы хоста.
+        #
+        # pull-filter: сервер 37.18.90.21 присылает `redirect-private bypass-dns`.
+        # На Linux это одно действие — маршрут /32 к самому серверу VPN через
+        # «исходный» шлюз (bypass-* только для Windows). Шлюз OpenVPN берёт из
+        # таблицы main (get_default_gateway читает только её), политику M2 не видит,
+        # и пакеты клиента к серверу уходят на физический интерфейс без метки —
+        # kill switch их отклоняет: `write UDPv4 [EHOSTUNREACH]: Operation not
+        # permitted`, обрыв и через ~2 мин уход на второй адрес со старым набором
+        # маршрутов. По VPN-INT-5 сервер и так достигается поверх туннеля, маршрут
+        # не нужен. Проверено 2026-12-03: с фильтром связь с 37.18.90.21 за 1 с,
+        # `ip route get` к серверу — через устройство туннеля.
+        #
+        # persist-remote-ip: имя сервера (ovpn.controlsystems.ru) входит в
+        # scoped-зону хоста и при живом tun0 резолвится через туннель. Без опции
+        # OpenVPN, перебрав запомненные адреса, резолвит имя заново, а persist-tun
+        # из профиля держит tun0 поднятым — запрос ушёл бы в мёртвый туннель, и
+        # переподключение зависло бы. С опцией перебираются запомненные адреса;
+        # полный перезапуск юнита снимает tun0 и резолвит имя штатно.
+        config = ''
+          config ${assetsFile "vpn-client/${config.my.host.name}.ovpn"}
+          pull-filter ignore "redirect-private"
+          persist-remote-ip
+        '';
         authUserPass = config.sops.secrets."vpnClient.credentials".path;
         autoStart = false;
       };
