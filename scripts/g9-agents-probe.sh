@@ -22,6 +22,13 @@ if [ -n "${AI_AGENT:-}" ]; then
   echo "g9-agents-probe: внутри песочницы агента (AI_AGENT=$AI_AGENT): откройте обычный терминал" >&2
   exit 1
 fi
+# agents-net, agents-sandbox-exec, agents-host не лежат в PATH пользователя — только в окружении лаунчера
+# (runtimeInputs обёртки writeShellApplication); берём PATH из самой обёртки.
+if command -v agent-launcher >/dev/null && ! command -v agents-net >/dev/null; then
+  pline=$(grep -m1 '^export PATH=' "$(readlink -f "$(command -v agent-launcher)")" || true)
+  # shellcheck disable=SC1090  # строка из обёртки в /nix/store, не пользовательский ввод
+  [ -z "$pline" ] || eval "$pline"
+fi
 for c in agent-launcher agents-net agents-sandbox-exec agents-host git timeout zstd python3; do
   command -v "$c" >/dev/null || { echo "g9-agents-probe: нет команды $c" >&2; exit 1; }
 done
