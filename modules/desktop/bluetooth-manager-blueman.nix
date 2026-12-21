@@ -35,6 +35,16 @@ _: {
       # создаётся; AuthAgent (запросы сопряжения) работает как раньше.
       dconf.settings."org/blueman/general".plugin-list = [ "!StatusIcon" ];
 
+      # UWSM запускает xdg-desktop-autostart.target. Без этой маски генератор
+      # systemd создаёт из blueman.desktop второй юнит app-blueman@autostart,
+      # и оба экземпляра одновременно запрашивают одно имя на шине (DESK-3).
+      xdg.configFile."autostart/blueman.desktop".text = ''
+        [Desktop Entry]
+        Type=Application
+        Name=Blueman Applet
+        Hidden=true
+      '';
+
       systemd.user.services.blueman-applet = {
         Unit = {
           Description = "Аплет Bluetooth (blueman)";
@@ -42,6 +52,9 @@ _: {
           After = [ "graphical-session.target" ];
         };
         Service = {
+          # Сохраняем контракт D-Bus юнита пакета при переопределении через HM.
+          Type = "dbus";
+          BusName = "org.blueman.Applet";
           ExecStart = "${pkgs.blueman}/bin/blueman-applet";
           Restart = "on-failure";
         };
