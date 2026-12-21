@@ -12,6 +12,7 @@ import re
 import stat
 import subprocess
 import tempfile
+import time
 
 
 SYSTEM = """
@@ -24,6 +25,9 @@ hypridle eww eww-bars effects-profile mako hyprpaper udiskie blueman-applet
 cliphist hyprpolkitagent swayosd-server
 """
 TIMERS = ("btrbk-system", "btrfs-scrub@-", "fstrim", "nix-gc")
+APPLET = "blueman-applet.service"
+XDG_APPLET = "app-blueman@autostart.service"
+APPLET_BUS = "org.blueman.Applet"
 PROCESSES = {
     "firefox", "Web Content", "Isolated Web Co", "chrome", "chromium", "code", "zed",
     "steam", "steamwebhelper", "Hyprland", "Xwayland", "ollama", "bifrost-http",
@@ -36,11 +40,13 @@ class Unavailable(Exception):
     """Нет прав, данных или необходимого инструмента."""
 
 
-def run(*argv):
+def run(*argv, empty_ok=False):
     result = subprocess.run(
         argv, stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace",
         timeout=8, env={**os.environ, "LC_ALL": "C", "SYSTEMD_COLORS": "0", "SYSTEMD_PAGER": "cat"},
     )
+    if empty_ok and result.returncode == 1 and not result.stdout and not result.stderr:
+        return ""
     if result.returncode:
         raise Unavailable
     return result.stdout
@@ -84,6 +90,8 @@ def unit_result(props, label):
         metrics["exit"] = int(props["ExecMainStatus"])
         if metrics["exit"] != 0:
             return ("WARN" if label == "btrbk-system.service" and metrics["exit"] == 10 else "FAIL"), metrics
+        if label == "ollama-model-loader.service" and restarts:
+            metrics["recovered"] = True
     elif active in ("activating", "deactivating", "reloading"):
         return "WARN", metrics
     elif active != "active":
@@ -91,11 +99,65 @@ def unit_result(props, label):
     return ("WARN" if restarts else "PASS"), metrics
 
 
+def bus_call(scope, *args):
+    # Не запускать наблюдаемую службу самой проверкой.
+    reply = run("busctl", "--" + scope, "--auto-start=no", "--timeout=3", "--json=short", *args)
+    data = json.loads(reply)["data"]
+    # У get-property в data само значение, у call — список возвращённых аргументов.
+    return data if args[0] == "get-property" else data[0]
+
+
+def blueman(props, xdg):
+    status, metrics = unit_result(props, APPLET)
+    metrics["xdg_active"] = xdg.get("ActiveState") == "active"
+    metrics["xdg_loaded"] = xdg.get("LoadState") == "loaded"
+    metrics["started"] = bool(int(props.get("ExecMainExitTimestampMonotonic", 0))) or metrics.get("active", False)
+    bus = ("call", "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus")
+    if not bus_call("user", *bus, "NameHasOwner", "s", APPLET_BUS):
+        return "FAIL", {**metrics, "owner": "none"}
+    pid = str(bus_call("user", *bus, "GetConnectionUnixProcessID", "s", APPLET_BUS))
+    owner = "other"
+    if props.get("MainPID") == pid:
+        owner = "home-manager"
+    elif xdg.get("MainPID") == pid:
+        owner = "xdg"
+    metrics["owner"] = owner
+    try:
+        plugins = bus_call("user", "call", APPLET_BUS, "/org/blueman/Applet", APPLET_BUS, "QueryPlugins")
+    except (Unavailable, subprocess.TimeoutExpired):
+        return "WARN", {**metrics, "reason": "plugins-unavailable"}
+    metrics["pairing_agent"] = "AuthAgent" in plugins
+    if not metrics["pairing_agent"] or props.get("ActiveState") == "failed":
+        return "FAIL", metrics
+    # Штатный выход второго экземпляра не означает, что агент сопряжения исчез.
+    if owner != "home-manager" or metrics["xdg_loaded"] or metrics["xdg_active"]:
+        return "WARN", metrics
+    return status, metrics
+
+
+def adapters():
+    root = Path("/sys/class/bluetooth")
+    devices = [p.name for p in root.iterdir() if re.fullmatch(r"hci[0-9]+", p.name)]
+    flags = {"adapters": len(devices), "soft_blocked": False, "hard_blocked": False}
+    for radio in Path("/sys/class/rfkill").glob("rfkill*"):
+        if (radio / "type").read_text().strip() == "bluetooth":
+            for mode in ("soft", "hard"):
+                flags[mode + "_blocked"] |= (radio / mode).read_text().strip() == "1"
+    flags["powered"] = sum(bus_call("system", "get-property", "org.bluez", "/org/bluez/" + device,
+                                    "org.bluez.Adapter1", "Powered") for device in devices)
+    if not devices:
+        return "FAIL", flags
+    if flags["soft_blocked"] or flags["hard_blocked"] or not flags["powered"]:
+        return "WARN", flags
+    return "PASS", flags
+
+
 def systemd(report, scope, names):
     command = ["systemctl", "--" + scope, "--no-pager"]
     failed = run(*command, "--failed", "--plain", "--no-legend", "list-units").splitlines()
-    fields = "Id,LoadState,ActiveState,Result,NRestarts,ExecMainStatus,ExecMainExitTimestampMonotonic"
-    output = run(*command, "show", "--property=" + fields, *names)
+    fields = "Id,LoadState,ActiveState,Result,NRestarts,ExecMainStatus,ExecMainExitTimestampMonotonic,MainPID"
+    extra = [XDG_APPLET] if APPLET in names else []
+    output = run(*command, "show", "--property=" + fields, *names, *extra)
     records = {}
     for block in output.strip().split("\n\n"):
         props = dict(line.split("=", 1) for line in block.splitlines() if "=" in line)
@@ -104,23 +166,62 @@ def systemd(report, scope, names):
     if not records:
         raise Unavailable
     for name, label in names.items():
-        probe(report, scope + "/" + label, unit_result, records.get(name, {}), label)
+        if name == APPLET:
+            probe(report, scope + "/" + label, blueman, records.get(name, {}), records.get(XDG_APPLET, {}))
+        else:
+            probe(report, scope + "/" + label, unit_result, records.get(name, {}), label)
     return verdict(not failed, failed_count=len(failed))
 
 
 def journal(scope, names):
     # Проверяем видимость журнала до фильтрации. Пустая выборка при отсутствии доступа обманчива.
     command = ["journalctl", "--" + scope, "-b", "--no-pager", "-o", "json",
-               "--output-fields=PRIORITY,_TRANSPORT,_SYSTEMD_UNIT,_SYSTEMD_USER_UNIT"]
+               "--output-fields=PRIORITY,_TRANSPORT,_SYSTEMD_UNIT,_SYSTEMD_USER_UNIT,_COMM"]
     if not run(*command, "-n", "1").strip():
         raise Unavailable
     rows = run(*command, "-p", "err", "-n", "500").splitlines()
-    counts = Counter()
+    counts, processes = Counter(), Counter()
+    recent = 0
+    cutoff = (time.monotonic() - 300) * 1_000_000
+    known = PROCESSES | {"blueman-applet", "bluetoothd", "systemd", "dbus-broker", "dbus-daemon",
+                         "wireplumber", "pipewire", "uwsm", "kded6", "xdg-desktop-por", "NetworkManager"}
     field = "_SYSTEMD_USER_UNIT" if scope == "user" else "_SYSTEMD_UNIT"
     for row in rows:
         rec = json.loads(row)
         counts["kernel" if rec.get("_TRANSPORT") == "kernel" else names.get(rec.get(field), "other")] += 1
-    return ("WARN" if rows else "PASS"), {"errors": dict(counts), "limit_reached": len(rows) == 500}
+        comm = rec.get("_COMM")
+        if isinstance(comm, str) and comm in known:
+            processes[comm] += 1
+        if "__MONOTONIC_TIMESTAMP" in rec:
+            recent += int(rec["__MONOTONIC_TIMESTAMP"]) >= cutoff
+    return ("WARN" if rows else "PASS"), {"errors": dict(counts), "limit_reached": len(rows) == 500,
+                                         "last_5min": recent, "processes": dict(processes)}
+
+
+def journal_hints(scope):
+    # Фильтрация MESSAGE выполняется внутри journalctl. В Python приходят только
+    # приоритеты, в отчёт попадают лишь счётчики. Категории могут пересекаться.
+    patterns = {
+        "bluetooth": r"bluetooth|bluez|blueman|btusb|btmtk|hci[0-9]",
+        "firmware": r"firmware|ACPI BIOS|microcode",
+        "usb": r"usb [0-9]|xhci|device descriptor",
+        "graphics": r"nvidia|NVRM|i915|\bdrm\b|hyprland",
+        "storage": r"nvme|btrfs|I/O error|read-only file system",
+        "network": r"mt79|wlan|wi-fi|networkmanager|tunnel-xray",
+        "timeouts": r"timed out|timeout|error -110\b",
+        "audio": r"pipewire|wireplumber|alsa|a2dp|avdtp|headset",
+        "pairing": r"authentication|pairing|auth failed|link key",
+        "connection": r"connect(ion)? (failed|refused|reset)|failed to connect|disconnected",
+        "startup": r"failed to (start|activate)|already running|already owned|name.*taken",
+    }
+    counts = {}
+    for label, pattern in patterns.items():
+        hits = run("journalctl", "--" + scope, "-b", "--no-pager", "-q", "-p", "err", "-n", "500",
+                   "--case-sensitive=no", "--grep=" + pattern, "-o", "json", "--output-fields=PRIORITY",
+                   empty_ok=True)
+        if hits.strip():
+            counts[label] = len(hits.splitlines())
+    return counts
 
 
 def storage(mount):
@@ -267,6 +368,7 @@ def generation():
 def collect():
     report = {}
     probe(report, "gpu", graphics)
+    probe(report, "bluetooth", adapters)
     probe(report, "generation", generation)
     probe(report, "root", storage, "/")
     probe(report, "esp", storage, "/boot")
@@ -278,6 +380,12 @@ def collect():
         names = {label.format(user=user): label.replace("{user}", "user") for label in units(scope == "user")}
         probe(report, scope + "/failed", systemd, report, scope, names)
         probe(report, scope + "/journal", journal, scope, names)
+        entry = report[scope + "/journal"]
+        if entry.get("errors"):
+            try:
+                entry["matches"] = journal_hints(scope)
+            except (OSError, Unavailable, subprocess.TimeoutExpired):
+                entry["hints_unavailable"] = True
     for name, fn in (("display", display), ("audio", audio), ("routes", routes), ("dns", dns),
                      ("killswitch", killswitch), ("listeners", listeners)):
         probe(report, name, fn)
@@ -312,6 +420,37 @@ def self_test():
     assert unit_result({**state, "NRestarts": 2}, "demo.service")[0] == "WARN"
     assert unit_result({**state, "Result": "exit-code"}, "demo.service")[0] == "FAIL"
     assert unit_result({**state, "ActiveState": "inactive"}, "fstrim.service")[0] == "SKIP"
+    ended = {**state, "ActiveState": "inactive", "ExecMainExitTimestampMonotonic": 10, "ExecMainStatus": 0}
+    loader = "ollama-model-loader.service"
+    status, metrics = unit_result({**ended, "NRestarts": 1}, loader)
+    assert status == "WARN" and metrics["recovered"] and metrics["exit"] == 0
+    assert unit_result({**ended, "NRestarts": 2}, loader)[0] == "WARN"
+    assert unit_result({**ended, "ExecMainStatus": 1}, loader)[0] == "FAIL"
+    active = {**state, "MainPID": "42"}
+    with patch(__name__ + ".run", side_effect=['{"data":true}', '{"data":[false]}']):
+        assert bus_call("system", "get-property") is True
+        assert bus_call("user", "call") is False
+    for hm, xdg, owner, expected in (
+        (active, {}, "home-manager", "PASS"),
+        (active, ended, "home-manager", "WARN"),
+        (ended, active, "xdg", "WARN"),
+        (ended, {}, "other", "WARN"),
+    ):
+        with patch(__name__ + ".bus_call", side_effect=[True, 42, ["AuthAgent"]]):
+            status, details = blueman(hm, xdg)
+            assert status == expected and details["owner"] == owner
+            assert "42" not in json.dumps(details)
+    with patch(__name__ + ".bus_call", return_value=False):
+        assert blueman(ended, {})[0] == "FAIL"
+    with patch(__name__ + ".bus_call", side_effect=[True, 42, []]):
+        assert blueman(active, {})[0] == "FAIL"
+    with patch.object(Path, "glob", return_value=[]), patch.object(Path, "iterdir") as devices:
+        devices.return_value = []
+        assert adapters()[0] == "FAIL"
+        devices.return_value = [Path("hci0")]
+        with patch(__name__ + ".bus_call", side_effect=[False, True]):
+            assert adapters()[0] == "WARN"
+            assert adapters()[0] == "PASS"
     result = {}
     names = {"demo.service": "demo.service"}
     records = "Id=demo.service\nLoadState=loaded\nActiveState=active\nNRestarts=0\n"
@@ -325,6 +464,13 @@ def self_test():
         probe(result, "missing-journal", journal, "system", names)
     assert result["missing-journal"]["status"] == "SKIP"
     assert "private" not in json.dumps(result)
+
+    def filtered(*args, **kwargs):
+        assert "--output-fields=PRIORITY" in args
+        return "{}\n{}\n" if any(s.startswith("--grep=bluetooth") for s in args) else ""
+
+    with patch(__name__ + ".run", side_effect=filtered):
+        assert journal_hints("user") == {"bluetooth": 2}
     with patch(__name__ + ".run", return_value="LISTEN 0 128 0.0.0.0:8888 *:*"):
         assert listeners()[0] == "FAIL"
     both = "th dport { 53, 853 } reject\nip daddr { 192.168.0.0/16 } accept"
@@ -350,6 +496,9 @@ def main():
         parser.error("нельзя безопасно записать отчёт в ~/g9-probe/")
     counts = Counter(item["status"] for item in report.values())
     print(" ".join(f"{key}={counts[key]}" for key in ("PASS", "FAIL", "WARN", "SKIP")))
+    for status in ("FAIL", "WARN", "SKIP"):
+        if counts[status]:
+            print(status, *sorted(name for name, item in report.items() if item["status"] == status))
     print(path)
     return int(bool(counts["FAIL"]))
 
