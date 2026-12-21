@@ -25,6 +25,9 @@ _: {
       pkgs.ruff
       pkgs.lua-language-server
       pkgs.bash-language-server
+      # Squawk обслуживает SQL в редакторе без подключения к БД.
+      # SQLFluff нужен для lint и форматирования, команды lsp у него нет.
+      pkgs.squawk
       pkgs.sqlfluff
       # запасной для GUI-IDE без direnv (R6.x, см. выше)
       pkgs.uv
