@@ -8,8 +8,8 @@
 # тот же приём, что zsh-env у shell-zsh.nix (сама фича пишет файл в каталог,
 # которым владеет dotfiles-link, DOT-5/§2.4 AI_SUBSYSTEM.md); dotfiles читают
 # переменные, именам моделей там взяться нельзя (AI-ROLE-2, DOT-1/DOT-6).
-# Зависимости: host-facts (my.host.gpu.*), ai-facts (my.ai.*) — только чтение значений,
-# состав — пресетом ml (ARCH-3).
+# Зависимости: host-facts (my.host.gpu.*), ai-facts (my.ai.*), при M2 — факты
+# клиента из my.tunnel.route. Только чтение значений, состав — пресетом ml (ARCH-3).
 { lib, ... }:
 {
   flake.modules.nixos.inference-service-ollama =
@@ -97,6 +97,15 @@
       };
 
       environment.systemPackages = [ inferenceRelease ];
+
+      # В M2 маршрут появляется в ExecStartPost клиента, уже после network-online.
+      # Упорядочиваем только фоновый pull при совместном старте. After не тянет
+      # клиент за собой и не мешает серверу отвечать локально без сети.
+      systemd.services.ollama-model-loader =
+        lib.mkIf (config.services.ollama.loadModels != [ ] && (config.my.tunnel.mode or null) == "m2")
+          {
+            after = config.my.tunnel.route.restartUnits or [ ];
+          };
 
       # "+": модуль грузит root, основной процесс остаётся в песочнице сервиса.
       systemd.services.ollama.serviceConfig.ExecStartPre = lib.mkIf (gpu.compute == "cuda") [
