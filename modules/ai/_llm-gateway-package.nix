@@ -8,8 +8,7 @@
 # свой npm-хэш) — панель нам не нужна (AI-GW-11 веб-подписку не обслуживает), поэтому
 # постоянно используется их же запасной путь (пустая bifrost-http/ui/index.html).
 # hash источника (fetchFromGitHub) — получен первой сборкой 2026-10-28, см. ниже.
-# go_1_27 в стабильном канале 26.05 — ПРОВЕРИТЬ (go.mod требует 1.27.0); если нет —
-# точечно из нестабильного канала (ARCH-14) под тем же именем атрибута.
+# go.mod требует 1.27.0.
 { pkgs, lib }:
 let
   src = pkgs.fetchFromGitHub {
@@ -69,8 +68,63 @@ buildGoModule {
 
   postPatch = localReplaces;
 
-  # go:embed all:ui в main.go — без веб-панели отдаём заглушку (AI-GW-11, см. шапку).
+  # pinMCPClientImmutableFields в 2.1.0 навсегда закрепляет старую команду stdio
+  # даже при source_of_truth=config.json. После синхронизации с БД подменяем только
+  # копию для запуска. При откате прежний бинарник прочтёт прежнюю команду из БД.
+  # Манифест задаёт юнит из Nix. Отсутствующих клиентов (AI-GW-9) не добавляем.
   preBuild = ''
+    substituteInPlace bifrost-http/lib/config.go \
+      --replace-fail 'loadMCPConfig(ctx, config, &configData)' \
+      'loadMCPConfig(ctx, config, &configData)
+      if err := applyNixStdio(config); err != nil {
+          return nil, err
+      }'
+    cat >> bifrost-http/lib/config.go <<'EOF'
+
+    func applyNixStdio(config *Config) error {
+        path, managed := os.LookupEnv("BIFROST_NIX_STDIO_MANIFEST")
+        if !managed {
+            return nil
+        }
+        inStore := func(p string) bool {
+            return filepath.Clean(p) == p && filepath.Dir(p) == "/nix/store"
+        }
+        if !inStore(path) {
+            return errors.New("untrusted Nix stdio manifest path")
+        }
+        raw, err := os.ReadFile(path)
+        var commands map[string]schemas.MCPStdioConfig
+        if err != nil || json.Unmarshal(raw, &commands) != nil || commands == nil {
+            return errors.New("cannot load Nix stdio manifest")
+        }
+        if config.MCPConfig == nil {
+            return nil
+        }
+        runtime := *config.MCPConfig
+        runtime.ClientConfigs = slices.Clone(runtime.ClientConfigs)
+        for i, client := range runtime.ClientConfigs {
+            if client == nil {
+                continue
+            }
+            cmd, ok := commands[client.ID]
+            if !ok && client.ConnectionType != schemas.MCPConnectionTypeSTDIO {
+                continue
+            }
+            suffix := "-mcp-" + strings.ReplaceAll(client.ID, "_", "-")
+            if !ok || client.ID == "" || client.ID != client.Name ||
+                client.ConnectionType != schemas.MCPConnectionTypeSTDIO || client.AuthType != schemas.MCPAuthTypeNone ||
+                !inStore(cmd.Command) || !strings.HasSuffix(cmd.Command, suffix) || len(cmd.Envs) != 0 {
+                return errors.New("MCP client does not match Nix stdio manifest")
+            }
+            next := *client
+            next.StdioConfig = &cmd
+            runtime.ClientConfigs[i] = &next
+        }
+        config.MCPConfig = &runtime
+        return nil
+    }
+    EOF
+    # go:embed all:ui в main.go — без веб-панели отдаём заглушку (AI-GW-11).
     rm -rf bifrost-http/ui
     mkdir -p bifrost-http/ui
     printf '%s\n' '<!doctype html><meta charset="utf-8"><title>Bifrost</title>' > bifrost-http/ui/index.html

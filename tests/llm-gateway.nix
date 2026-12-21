@@ -93,10 +93,9 @@ let
           secretEnv = "FAKE_SECRET";
         };
       };
-  mcpBuild = import ../modules/ai/_llm-gateway-mcp.nix { inherit lib pkgs; } {
-    policy = mcpPolicy;
-    inherit agents;
-  };
+  mkMcp =
+    policy: import ../modules/ai/_llm-gateway-mcp.nix { inherit lib pkgs; } { inherit policy agents; };
+  mcpBuild = mkMcp mcpPolicy;
   template = buildConfig {
     inherit agents;
     mcp = mcpBuild;
@@ -109,34 +108,65 @@ let
     # из пустого файла (иначе первый старт грузит его с getbifrost.ai).
     pricingUrl = "file://${pricingFile}";
     frameworkOverride.framework.pricing.model_parameters_url = "file://${pkgs.writeText "model-params.json" "{}"}";
+    frameworkOverride.framework.pricing.mcp_library_sync_interval = 0;
   };
 
-  service = import ../modules/ai/_llm-gateway-service.nix {
-    inherit
-      lib
-      pkgs
-      pkg
-      template
-      ;
-    user = "alice";
-    group = "alice";
-    port = 11501;
-    keyIds = [
-      "dsh-online"
-      "dsh-offline"
-      "localonly-online"
-      "localonly-offline"
-      "mcpagent-online"
-      "mcpagent-offline"
-    ];
-    mcpSecrets = map (
-      s:
-      s
-      // {
-        src = if s.homeFile != null then "/home/alice/${s.homeFile}" else "/etc/test-secrets/mcp-${s.id}";
-      }
-    ) mcpBuild.secrets;
-  };
+  mkService =
+    template:
+    import ../modules/ai/_llm-gateway-service.nix {
+      inherit
+        lib
+        pkgs
+        pkg
+        template
+        ;
+      user = "alice";
+      group = "alice";
+      port = 11501;
+      keyIds = [
+        "dsh-online"
+        "dsh-offline"
+        "localonly-online"
+        "localonly-offline"
+        "mcpagent-online"
+        "mcpagent-offline"
+      ];
+      mcpSecrets = map (
+        s:
+        s
+        // {
+          src = if s.homeFile != null then "/home/alice/${s.homeFile}" else "/etc/test-secrets/mcp-${s.id}";
+        }
+      ) mcpBuild.secrets;
+    };
+  service = mkService template;
+  # Поколение B меняет и путь обёртки, и аргументы, сохраняя id и имя.
+  mcpB = mkMcp (
+    mcpPolicy
+    // {
+      fake-stdio = mcpPolicy.fake-stdio // {
+        env.FAKE_PLAIN = "generation-b";
+        args = [ "argument-b" ];
+      };
+    }
+  );
+  serviceB = mkService (template // { mcp = mcpB.section; });
+  # Один бинарник и каталог состояния. Меняем рендер и манифест вместе, как при
+  # переключении системы. Без манифеста работает исходный код Bifrost 2.1.0.
+  overrideManifest = path: ''
+    [Service]
+    Restart=no
+    Environment=BIFROST_NIX_STDIO_MANIFEST=${path}
+  '';
+  # Обе команды существуют в store, но fake_stdio не должен получать обёртку fake_file.
+  fileCommand =
+    (lib.findFirst (c: c.name == "fake_file") null mcpBuild.section.client_configs).stdio_config;
+  wrongWrapper = pkgs.writeText "wrong-wrapper.json" (
+    builtins.toJSON {
+      fake_file = fileCommand;
+      fake_stdio = fileCommand;
+    }
+  );
 
   fakeMcpStdio = pkgs.writers.writePython3 "fake-mcp-stdio" { doCheck = false; } ''
     import json
@@ -161,6 +191,7 @@ let
             res = {"content": [{"type": "text", "text": json.dumps({
                 "secret": os.environ.get("FAKE_SECRET"),
                 "plain": os.environ.get("FAKE_PLAIN"),
+                "args": sys.argv[1:],
                 "home": os.environ.get("HOME"),
             })}]}
         else:
@@ -294,9 +325,22 @@ pkgs.testers.runNixOSTest {
     environment.systemPackages = [
       pkgs.curl
       pkgs.jq
+      pkgs.sqlite
     ];
 
     environment.etc = {
+      "gateway-b.conf".text = overrideManifest serviceB.environment.BIFROST_NIX_STDIO_MANIFEST + ''
+        ExecStartPre=
+        ${lib.concatMapStringsSep "\n" (cmd: "ExecStartPre=${cmd}") serviceB.serviceConfig.ExecStartPre}
+      '';
+      "gateway-rollback.conf".text = ''
+        [Service]
+        UnsetEnvironment=BIFROST_NIX_STDIO_MANIFEST
+      '';
+      "gateway-invalid.conf".text = overrideManifest (pkgs.writeText "bad-manifest.json" "{");
+      "gateway-incomplete.conf".text = overrideManifest (pkgs.writeText "incomplete-manifest.json" "{}");
+      "gateway-wrong-wrapper.conf".text = overrideManifest wrongWrapper;
+      "gateway-untrusted.conf".text = overrideManifest "/var/lib/llm-gateway-alice/copy-stdio.json";
       "test-secrets/mcp-fake-http" = {
         text = "fake-mcp-token\n";
         mode = "0400";
@@ -314,27 +358,28 @@ pkgs.testers.runNixOSTest {
 
     systemd.tmpfiles.rules = [ "f /home/alice/mcp-token-file 0600 alice alice - file-secret" ];
 
-    systemd.services.fake-mcp-http = {
-      wantedBy = [ "multi-user.target" ];
-      serviceConfig.ExecStart = fakeMcpHttp;
-    };
-
-    systemd.services.fake-provider = {
-      wantedBy = [ "multi-user.target" ];
-      serviceConfig.ExecStart = fakeProvider;
-    };
-
-    systemd.services.llm-gateway-alice = service // {
-      after = service.after ++ [
-        "fake-provider.service"
-        "fake-mcp-http.service"
-      ];
+    systemd.services = {
+      fake-mcp-http = {
+        wantedBy = [ "multi-user.target" ];
+        serviceConfig.ExecStart = fakeMcpHttp;
+      };
+      fake-provider = {
+        wantedBy = [ "multi-user.target" ];
+        serviceConfig.ExecStart = fakeProvider;
+      };
+      llm-gateway-alice = service // {
+        after = service.after ++ [
+          "fake-provider.service"
+          "fake-mcp-http.service"
+        ];
+      };
     };
   };
 
   testScript = ''
     import json
     import shlex
+    from datetime import timedelta
 
     PORT = 11501
     LOG = "/var/log/fake-provider.jsonl"
@@ -454,13 +499,16 @@ pkgs.testers.runNixOSTest {
         assert code == 200, (code, body)
         return sorted(t["name"] for t in body["result"]["tools"])
 
-    machine.wait_until_succeeds(
-        "test $(curl -s -m 10 -H 'x-bf-vk: " + key("mcpagent-online") + "' "
-        "-H 'Content-Type: application/json' "
-        "-d '{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}' "
-        f"http://127.0.0.1:{PORT}/mcp | jq '.result.tools | length') -ge 2",
-        timeout=90,
-    )
+    def wait_for_mcp():
+        machine.wait_until_succeeds(
+            "test $(curl -s -m 10 -H 'x-bf-vk: " + key("mcpagent-online") + "' "
+            "-H 'Content-Type: application/json' "
+            "-d '{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}' "
+            f"http://127.0.0.1:{PORT}/mcp | jq '.result.tools | length') -ge 3",
+            timeout=timedelta(seconds=90),
+        )
+
+    wait_for_mcp()
     names = mcp_tools(key("mcpagent-online"))
     print("MCP, инструменты ключа mcpagent-online:", names)
     assert any(n.startswith("fake_http") for n in names), names
@@ -486,11 +534,15 @@ pkgs.testers.runNixOSTest {
     # stdio: секрет из учётных данных и несекретная переменная дошли до сервера через обёртку;
     # HOME — в состоянии службы (DynamicUser).
     wid = [n for n in names if n.startswith("fake_stdio")][0]
-    code, body = mcp("tools/call", key("mcpagent-online"), {"name": wid, "arguments": {}})
-    assert code == 200, (code, body)
-    seen = json.loads(body["result"]["content"][0]["text"])
-    assert seen["secret"] == "fake-stdio-secret" and seen["plain"] == "plain-value", seen
-    assert seen["home"].startswith("/var/lib/"), seen
+
+    def check_stdio(plain, args):
+        code, body = mcp("tools/call", key("mcpagent-online"), {"name": wid, "arguments": {}})
+        assert code == 200 and not body["result"].get("isError"), code
+        seen = json.loads(body["result"]["content"][0]["text"])
+        assert seen["secret"] == "fake-stdio-secret" and seen["plain"] == plain
+        assert seen["args"] == args and seen["home"].startswith("/var/lib/")
+
+    check_stdio("plain-value", [])
 
     fid = [n for n in names if n.startswith("fake_file")][0]
     code, body = mcp("tools/call", key("mcpagent-online"), {"name": fid, "arguments": {}})
@@ -512,13 +564,64 @@ pkgs.testers.runNixOSTest {
     machine.fail("su alice -c 'ls /var/lib/private/llm-gateway-alice/mcp-secrets'")
     machine.fail("ps -eo args | grep -F fake-stdio-secret | grep -v grep")
 
-    # --- Постоянство ключей и возврат после перезапуска.
-    before = {n: key(n) for n in ["dsh-online", "localonly-offline"]}
-    machine.succeed("systemctl restart llm-gateway-alice.service")
-    machine.wait_for_open_port(PORT)
-    assert before == {n: key(n) for n in ["dsh-online", "localonly-offline"]}, "ключи не должны меняться"
+    # --- Обновление A → B → B (хэш совпал) → возврат к штатному поведению A.
+    unit = "llm-gateway-alice.service"
+    dropin = f"/run/systemd/system/{unit}.d/override.conf"
+    state = "/var/lib/private/llm-gateway-alice"
+    before = {n: key(n) for n in vks}
+
+    def stored_stdio():
+        query = "SELECT config_hash, stdio_config_json FROM config_mcp_clients WHERE client_id='fake_stdio'"
+        [row] = json.loads(machine.succeed(f"sqlite3 -readonly -json {state}/config.db {shlex.quote(query)}"))
+        return json.loads(row["stdio_config_json"]), row["config_hash"]
+
+    def switch(variant):
+        machine.succeed(f"install -Dm0644 /etc/gateway-{variant}.conf {dropin}")
+        machine.succeed(f"systemctl daemon-reload && systemctl restart {unit}")
+
+    original, hash_a = stored_stdio()
+    assert original["command"].endswith("-mcp-fake-stdio")
+    hash_b = None
+    for variant in ["b", "b", "rollback"]:
+        with subtest(f"R9.12: stdio {variant} на существующей БД"):
+            switch(variant)
+            machine.wait_for_open_port(PORT)
+            wait_for_mcp()
+            assert {n: key(n) for n in vks} == before, "ключи не должны меняться"
+            assert mcp_tools(key("mcpagent-online")) == names
+            command, current_hash = stored_stdio()
+            assert command == original, "команда в БД должна пережить откат без изменений"
+            if variant == "b":
+                assert current_hash and current_hash != hash_a, "Bifrost не увидел шаблон B"
+                if hash_b is not None:
+                    assert current_hash == hash_b, "при повторном запуске B хэш должен совпасть"
+                hash_b = current_hash
+                check_stdio("generation-b", ["argument-b"])
+            else:
+                assert current_hash == hash_a, "не вернулся шаблон A"
+                check_stdio("plain-value", [])
+            code, body = mcp("tools/list", key("mcpagent-offline"))
+            assert code in (401, 403) or (code == 200 and not body["result"]["tools"])
+            code, body = mcp("tools/call", key("mcpagent-online"), {"name": hid, "arguments": {}})
+            assert code == 200 and body["result"]["content"][0]["text"] == "pong"
+
     code, _ = ask("local-chat", key("dsh-online"))
     assert code == 200
+
+    # С ошибочным манифестом нельзя незаметно запустить команду из старой БД.
+    machine.succeed(f"install -m0644 ${service.environment.BIFROST_NIX_STDIO_MANIFEST} {state}/copy-stdio.json")
+    for variant in ["invalid", "incomplete", "wrong-wrapper", "untrusted"]:
+        with subtest(f"Отказ при ошибке манифеста {variant}"):
+            switch(variant)
+            machine.wait_until_succeeds(f"systemctl is-failed --quiet {unit}", timeout=timedelta(seconds=30))
+            machine.fail(f"test -e {KEYS}/mcpagent-online")
+            assert stored_stdio() == (original, hash_a)
+
+    switch("rollback")
+    machine.wait_for_open_port(PORT)
+    wait_for_mcp()
+    check_stdio("plain-value", [])
+    assert {n: key(n) for n in vks} == before
 
     # --- Остановка убирает публикацию ключей.
     machine.succeed("systemctl stop llm-gateway-alice.service")

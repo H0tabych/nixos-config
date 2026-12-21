@@ -34,6 +34,14 @@
 let
   unit = "llm-gateway-${user}";
   templateFile = pkgs.writeText "${unit}.json" (builtins.toJSON template);
+  # Независимый от записываемого службой config.json список команд текущего
+  # поколения. Секреты читает сама обёртка. В манифесте только путь и аргументы.
+  stdio = lib.filter (
+    c: c.connection_type == "stdio" && c.auth_type == "none"
+  ) template.mcp.client_configs;
+  stdioManifest = pkgs.writeText "${unit}-stdio.json" (
+    builtins.toJSON (builtins.listToAttrs (map (c: lib.nameValuePair c.client_id c.stdio_config) stdio))
+  );
   bins = lib.makeBinPath [
     pkgs.coreutils
     pkgs.gnugrep
@@ -156,7 +164,9 @@ in
     filter
     prepare
   ];
-  environment = extraEnvironment;
+  environment = extraEnvironment // {
+    BIFROST_NIX_STDIO_MANIFEST = "${stdioManifest}";
+  };
   serviceConfig = {
     DynamicUser = true;
     StateDirectory = unit;
