@@ -1,7 +1,7 @@
 {
   description = "ml-cuda: cudaPackages для sm_75, только кэшируемые бинарные сборки (A.5)";
 
-  inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.05";
+  inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.11";
 
   outputs =
     { nixpkgs, ... }:
