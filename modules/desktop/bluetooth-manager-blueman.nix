@@ -30,10 +30,14 @@ _: {
         }
       ];
 
-      # `!` перед именем — отключение плагина (PluginManager blueman, ключ по умолчанию
-      # пуст, поэтому остальные плагины не затронуты). Без StatusIcon значок в трее не
-      # создаётся; AuthAgent (запросы сопряжения) работает как раньше.
-      dconf.settings."org/blueman/general".plugin-list = [ "!StatusIcon" ];
+      # ShowConnected загружает StatusIcon как зависимость даже при !StatusIcon.
+      # AutoConnect повторяет попытку каждую минуту даже для выключенного устройства.
+      # Список служб для подключения не меняем. За сопряжение отвечает AuthAgent.
+      dconf.settings."org/blueman/general".plugin-list = [
+        "!StatusIcon"
+        "!ShowConnected"
+        "!AutoConnect"
+      ];
 
       # UWSM запускает xdg-desktop-autostart.target. Без этой маски генератор
       # systemd создаёт из blueman.desktop второй юнит app-blueman@autostart,
