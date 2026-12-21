@@ -15,6 +15,10 @@ check:
     nix flake check
     bash scripts/check-lock.sh
 
+# R9.12. Из обычного терминала хоста, без повышения прав. self-test доступен и в песочнице.
+check-host mode="live":
+    nix shell --no-write-lock-file --inputs-from . nixpkgs#python3 --command python3 -I scripts/check-host.py {{quote(mode)}}
+
 # OPS-2, A2: каждый хост вычисляется до пути derivation, без сборки (тяжёлые
 # unfree-пакеты в CI не собираются). Полная сборка — только у хоста класса vm
 # (build-vm.yml); остальные хосты собираются на машине (OPS-3).
