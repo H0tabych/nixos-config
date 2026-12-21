@@ -23,7 +23,7 @@ grep -n "STO-4" docs/architecture/*.md
 
 | Файл | Что в нём | Префиксы ID |
 |---|---|---|
-| `ARCHITECTURE.md` | нормативная архитектура; критерии приёмки A1–A18 | ARCH, STO, SEC, NET, DESK, DOT, OPS, HOST, FEAT, SLOT, USER, DEV, APP |
+| `ARCHITECTURE.md` | нормативная архитектура; критерии приёмки A1–A19 | ARCH, STO, SEC, NET, DESK, DOT, OPS, HOST, FEAT, SLOT, USER, DEV, APP |
 | `STRUCTURE.md` | куда что класть в репозитории; проверки C1–C13 | STR |
 | `VPN_SUBSYSTEM.md` | туннель, DNS, kill switch | VPN |
 | `AI_SUBSYSTEM.md` | инференс, шлюз, агенты | AI |
