@@ -82,6 +82,8 @@ def unit_result(props, label):
     restarts = int(props.get("NRestarts", 0))
     metrics = {"active": active == "active", "restarts": restarts}
     if active == "failed" or props.get("Result", "success") not in ("", "success"):
+        if props.get("ExecMainStatus"):
+            metrics["exit"] = int(props["ExecMainStatus"])
         return "FAIL", metrics
     oneshot = label == "ollama-model-loader.service" or label.removesuffix(".service") in TIMERS
     if oneshot and active == "inactive":
@@ -89,6 +91,8 @@ def unit_result(props, label):
             return "SKIP", {"reason": "not-run-this-boot"}
         metrics["exit"] = int(props["ExecMainStatus"])
         if metrics["exit"] != 0:
+            # В старом поколении systemd считал 10 успехом даже при частичном
+            # отказе. В новом это failed, учтённый выше. Снимки сверяем отдельно.
             return ("WARN" if label == "btrbk-system.service" and metrics["exit"] == 10 else "FAIL"), metrics
         if label == "ollama-model-loader.service" and restarts:
             metrics["recovered"] = True
@@ -127,6 +131,7 @@ def blueman(props, xdg):
     except (Unavailable, subprocess.TimeoutExpired):
         return "WARN", {**metrics, "reason": "plugins-unavailable"}
     metrics["pairing_agent"] = "AuthAgent" in plugins
+    metrics["auto_connect"] = "AutoConnect" in plugins
     if not metrics["pairing_agent"] or props.get("ActiveState") == "failed":
         return "FAIL", metrics
     # Штатный выход второго экземпляра не означает, что агент сопряжения исчез.
@@ -181,26 +186,47 @@ def journal(scope, names):
         raise Unavailable
     rows = run(*command, "-p", "err", "-n", "500").splitlines()
     counts, processes = Counter(), Counter()
-    recent = 0
+    recent = Counter()
+    bluetooth_times = []
     cutoff = (time.monotonic() - 300) * 1_000_000
     known = PROCESSES | {"blueman-applet", "bluetoothd", "systemd", "dbus-broker", "dbus-daemon",
                          "wireplumber", "pipewire", "uwsm", "kded6", "xdg-desktop-por", "NetworkManager"}
     field = "_SYSTEMD_USER_UNIT" if scope == "user" else "_SYSTEMD_UNIT"
     for row in rows:
         rec = json.loads(row)
-        counts["kernel" if rec.get("_TRANSPORT") == "kernel" else names.get(rec.get(field), "other")] += 1
+        source = "kernel" if rec.get("_TRANSPORT") == "kernel" else names.get(rec.get(field), "other")
+        counts[source] += 1
         comm = rec.get("_COMM")
         if isinstance(comm, str) and comm in known:
             processes[comm] += 1
         if "__MONOTONIC_TIMESTAMP" in rec:
-            recent += int(rec["__MONOTONIC_TIMESTAMP"]) >= cutoff
+            timestamp = int(rec["__MONOTONIC_TIMESTAMP"])
+            if timestamp >= cutoff:
+                recent[source] += 1
+            if source == "bluetooth.service":
+                bluetooth_times.append(timestamp)
+    bluetooth_times.sort()
+    intervals = [b - a for a, b in zip(bluetooth_times, bluetooth_times[1:])]
     return ("WARN" if rows else "PASS"), {"errors": dict(counts), "limit_reached": len(rows) == 500,
-                                         "last_5min": recent, "processes": dict(processes)}
+                                         "last_5min": recent.total(), "recent_by_source": dict(recent),
+                                         "processes": dict(processes), "bluetooth_gaps": len(intervals),
+                                         "bluetooth_1min": sum(58e6 <= d <= 62e6 for d in intervals)}
+
+
+def matches(scope, patterns, *filters):
+    # Фильтрация MESSAGE выполняется внутри journalctl. В Python приходят только
+    # приоритеты, в отчёт попадают лишь счётчики. Категории могут пересекаться.
+    counts = {}
+    for label, pattern in patterns.items():
+        hits = run("journalctl", "--" + scope, "-b", *filters, "--no-pager", "-q", "-n", "500",
+                   "--case-sensitive=no", "--grep=" + pattern, "-o", "json", "--output-fields=PRIORITY",
+                   empty_ok=True)
+        if hits.strip():
+            counts[label] = len(hits.splitlines())
+    return counts
 
 
 def journal_hints(scope):
-    # Фильтрация MESSAGE выполняется внутри journalctl. В Python приходят только
-    # приоритеты, в отчёт попадают лишь счётчики. Категории могут пересекаться.
     patterns = {
         "bluetooth": r"bluetooth|bluez|blueman|btusb|btmtk|hci[0-9]",
         "firmware": r"firmware|ACPI BIOS|microcode",
@@ -214,14 +240,81 @@ def journal_hints(scope):
         "connection": r"connect(ion)? (failed|refused|reset)|failed to connect|disconnected",
         "startup": r"failed to (start|activate)|already running|already owned|name.*taken",
     }
-    counts = {}
-    for label, pattern in patterns.items():
-        hits = run("journalctl", "--" + scope, "-b", "--no-pager", "-q", "-p", "err", "-n", "500",
-                   "--case-sensitive=no", "--grep=" + pattern, "-o", "json", "--output-fields=PRIORITY",
-                   empty_ok=True)
-        if hits.strip():
-            counts[label] = len(hits.splitlines())
+    if scope == "system":
+        patterns.update({
+            "acpi_ecav": r"ACPI BIOS Error.*HEC\.ECAV",
+            "acpi_fan": r"acpi-fan.*failed to restore",
+        })
+    counts = matches(scope, patterns, "-p", "err")
+    if scope == "system":
+        counts.update(matches(scope, {
+            "bt_unreachable": r"Host is down|Host is unreachable|Unable to get .*SDP record",
+            "bt_retry": r"Reconnecting services failed|Timed out waiting for reply from agent",
+        }, "-p", "err", "-u", "bluetooth.service"))
     return counts
+
+
+def job_hints(report):
+    for unit, filters, patterns in (
+        ("btrbk-system.service", ["-I"], {
+            "created_home": r"\+\+\+ .*/home\.[0-9]{8}T[0-9]{4}",
+            "created_rootfs": r"\+\+\+ .*/rootfs\.[0-9]{8}T[0-9]{4}",
+            "target_aborted": r"Skipping target |!!! Target .* aborted",
+            "rotation_skipped": r"Skipping cleanup of snapshots",
+            "rotation_failed": r"Failed to delete subvolume",
+            "source_error": r"Failed to create snapshot|Skipping (sub)?volume |!!! (Sub)?volume .* aborted",
+        }),
+        ("ollama-model-loader.service", [], {
+            "api_unavailable": r"connection refused|could not connect to ollama|ollama server not responding",
+            "network": r"dial tcp|no such host|i/o timeout|network is unreachable|TLS handshake timeout",
+            "storage": r"no space left|read-only file system|permission denied",
+        }),
+    ):
+        entry = report.get("system/" + unit, {})
+        if entry.get("exit") or entry.get("restarts"):
+            try:
+                entry["matches"] = matches("system", patterns, "-u", unit, *filters)
+            except (OSError, Unavailable, subprocess.TimeoutExpired):
+                entry["hints_unavailable"] = True
+
+
+def snapshots(job):
+    # Берём время именно последнего запуска. Метка btrbk long — местное
+    # время с точностью до минуты. Между запусками в одну минуту возможен _N.
+    output = run("systemctl", "--system", "show", "--timestamp=unix", "btrbk-system.service",
+                 "--property=ExecMainStartTimestamp,ExecMainExitTimestamp")
+    times = dict(line.split("=", 1) for line in output.splitlines() if "=" in line)
+    stamps = [times.get("ExecMain" + key + "Timestamp", "") for key in ("Start", "Exit")]
+    if not all(re.fullmatch(r"@[1-9][0-9]*", s) for s in stamps):
+        return "SKIP", {"reason": "no-completed-run"}
+    start, end = (dt.datetime.fromtimestamp(int(s[1:])).replace(second=0) for s in stamps)
+    if start > end:
+        raise Unavailable
+    path = "/.snapshots"
+    if run("findmnt", "-rn", "-M", path, "-o", "FSTYPE,FSROOT").split() != ["btrfs", "/snapshots"]:
+        raise Unavailable
+    # Читаем только метаданные верхнего уровня. Корень подтома имеет inode 256.
+    found = {"home": set(), "rootfs": set()}
+    with os.scandir(path) as entries:
+        for entry in entries:
+            match = re.fullmatch(r"(home|rootfs)\.([0-9]{8}T[0-9]{4})(?:_[0-9]+)?", entry.name)
+            if not match or not entry.is_dir(follow_symlinks=False):
+                continue
+            stamp = dt.datetime.strptime(match[2], "%Y%m%dT%H%M")
+            if start <= stamp <= end and entry.stat(follow_symlinks=False).st_ino == 256:
+                found[match[1]].add(stamp)
+    metrics = {name: bool(times) for name, times in found.items()}
+    if not found["home"] & found["rootfs"]:
+        return "FAIL", metrics
+    # Второй запуск в ту же минуту мог завершиться лишь частично. По одним
+    # именам нельзя отличить старую пару от созданной этим запуском.
+    if job.get("status") != "PASS":
+        hints = job.get("matches", {})
+        if hints.get("source_error"):
+            return "FAIL", {**metrics, "reason": "source-error"}
+        if not (hints.get("created_home") and hints.get("created_rootfs")):
+            return "WARN", {**metrics, "reason": "creation-unconfirmed"}
+    return "PASS", metrics
 
 
 def storage(mount):
@@ -386,6 +479,8 @@ def collect():
                 entry["matches"] = journal_hints(scope)
             except (OSError, Unavailable, subprocess.TimeoutExpired):
                 entry["hints_unavailable"] = True
+    job_hints(report)
+    probe(report, "snapshots", snapshots, report.get("system/btrbk-system.service", {}))
     for name, fn in (("display", display), ("audio", audio), ("routes", routes), ("dns", dns),
                      ("killswitch", killswitch), ("listeners", listeners)):
         probe(report, name, fn)
@@ -413,7 +508,7 @@ def save(report):
 
 
 def self_test():
-    from unittest.mock import patch
+    from unittest.mock import MagicMock, patch
 
     state = {"LoadState": "loaded", "ActiveState": "active"}
     assert unit_result(state, "demo.service")[0] == "PASS"
@@ -426,6 +521,36 @@ def self_test():
     assert status == "WARN" and metrics["recovered"] and metrics["exit"] == 0
     assert unit_result({**ended, "NRestarts": 2}, loader)[0] == "WARN"
     assert unit_result({**ended, "ExecMainStatus": 1}, loader)[0] == "FAIL"
+    backup = {**ended, "ExecMainStatus": "10"}
+    assert unit_result(backup, "btrbk-system.service")[0] == "WARN"
+    status, metrics = unit_result({**backup, "ActiveState": "failed"}, "btrbk-system.service")
+    assert status == "FAIL" and metrics["exit"] == 10
+    start = int(dt.datetime(2026, 12, 21, 23, 59, 59).timestamp())
+    run_times = f"ExecMainStartTimestamp=@{start}\nExecMainExitTimestamp=@{start+2}\n"
+    with patch(__name__ + ".run", side_effect=[run_times, "btrfs /snapshots"] * 6), \
+            patch.object(os, "scandir") as scan:
+        entries = [MagicMock() for _ in range(3)]
+        for item, name in zip(entries, ("home.20261222T0000_1", "rootfs.20261222T0000", "rootfs.20261220T0000")):
+            item.name = name
+            item.is_dir.return_value = True
+            item.stat.return_value.st_ino = 256
+        scan.return_value.__enter__.return_value = entries
+        ok = {"status": "PASS"}
+        assert snapshots(ok)[0] == "PASS"
+        hints = {"created_home": 1}
+        partial = {"status": "WARN", "exit": 10, "matches": hints}
+        assert snapshots(partial)[0] == "WARN"
+        hints["created_rootfs"] = 1
+        assert snapshots(partial)[0] == "PASS"
+        hints["source_error"] = 1
+        assert snapshots(partial)[0] == "FAIL"
+        entries[1].stat.return_value.st_ino = 300
+        assert snapshots(ok)[0] == "FAIL"
+        entries[1].is_dir.return_value = False
+        assert snapshots(ok)[0] == "FAIL"
+        entries[1].is_dir.assert_called_with(follow_symlinks=False)
+    with patch(__name__ + ".run", return_value="ExecMainStartTimestamp=\n"):
+        assert snapshots({})[0] == "SKIP"
     active = {**state, "MainPID": "42"}
     with patch(__name__ + ".run", side_effect=['{"data":true}', '{"data":[false]}']):
         assert bus_call("system", "get-property") is True
@@ -464,6 +589,13 @@ def self_test():
         probe(result, "missing-journal", journal, "system", names)
     assert result["missing-journal"]["status"] == "SKIP"
     assert "private" not in json.dumps(result)
+    rows = "\n".join(json.dumps({"_SYSTEMD_UNIT": "bluetooth.service", "__MONOTONIC_TIMESTAMP": t})
+                     for t in (1000000, 61000000, 121000000, 129000000))
+    with patch(__name__ + ".run", side_effect=["{}", rows]), patch.object(time, "monotonic", return_value=400):
+        source = "bluetooth.service"
+        _, details = journal("system", {source: source})
+        assert details["bluetooth_1min"] == 2 and details["bluetooth_gaps"] == 3
+        assert details["recent_by_source"] == {source: 2} and details["last_5min"] == 2
 
     def filtered(*args, **kwargs):
         assert "--output-fields=PRIORITY" in args
