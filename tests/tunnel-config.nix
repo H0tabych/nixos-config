@@ -70,7 +70,7 @@ pkgs.runCommand "tunnel-config"
   {
     # Тот же пакет, что у tunnel-xray: проверять надо ядром, которое будет работать.
     nativeBuildInputs = [
-      m1Host.pkgs.unstable.xray
+      m1Host.config.system.build.tunnelXray
       pkgs.jq
     ];
   }

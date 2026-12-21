@@ -1,8 +1,8 @@
 # Проверка свойства (STRUCTURE 5.1): слот `web-search` (AI-CTX-4, R9.23) — SearXNG слушает
 # только loopback, отвечает JSON (по нему работает MCP-сервер), секрет службы создан юнитом
 # и недоступен пользователю, а команда `web-search-mcp` из политики шлюза — настоящий
-# MCP-сервер по stdio. Выход в интернет в ВМ нет: поисковые движки недоступны, поэтому
-# проверяется ответ службы, а не выдача.
+# MCP-сервер по stdio. В ВМ нет выхода в интернет, поэтому проверяем доступ MCP к
+# локальному /config и ответ службы на запрос, выдачу поисковых движков не проверяем.
 {
   pkgs,
   nixosModules,
@@ -10,11 +10,12 @@
 }:
 let
   n = nixosModules;
+  client = pkgs.python3.withPackages (py: [ py.mcp_1 ]);
 in
 pkgs.testers.runNixOSTest {
   name = "web-search";
 
-  # Нужен overlay из nix-settings (pkgs.unstable: mcp-searxng), как на настоящем хосте.
+  # nix-settings задаёт system.stateVersion и настраивает nixpkgs как на хосте.
   node.pkgsReadOnly = false;
 
   nodes.machine =
@@ -36,10 +37,29 @@ pkgs.testers.runNixOSTest {
 
       environment.systemPackages = [
         pkgs.curl
-        pkgs.jq
+        client
       ];
-      # Путь команды из политики шлюза — туда, где его ждёт тест.
-      environment.etc."web-search-mcp-command".text = config.my.ai.gateway.mcp.web-search.command;
+      # tools/list работает даже без SEARXNG_URL. Проверяем, что через команду
+      # из политики шлюза MCP-сервер действительно видит локальную службу.
+      environment.etc."web-search-mcp-probe.py".text = ''
+        import asyncio
+        import json
+        from mcp import ClientSession, StdioServerParameters
+        from mcp.client.stdio import stdio_client
+
+        async def check():
+            server = StdioServerParameters(command=${builtins.toJSON config.my.ai.gateway.mcp.web-search.command})
+            async with stdio_client(server) as streams, ClientSession(*streams) as session:
+                await session.initialize()
+                tools = await session.list_tools()
+                assert "searxng_web_search" in {tool.name for tool in tools.tools}
+                reply = await session.call_tool("searxng_instance_info", {})
+                assert not reply.isError, reply
+                info = json.loads(reply.content[0].text)
+                assert info["available"] and info["instancesReachable"] == ["http://127.0.0.1:8888"], info
+
+        asyncio.run(check())
+      '';
       users.users.alice = {
         isNormalUser = true;
         uid = 2001;
@@ -60,21 +80,11 @@ pkgs.testers.runNixOSTest {
     out = machine.succeed("curl -s -m 60 'http://127.0.0.1:8888/search?q=test&format=json'")
     assert "results" in json.loads(out), out[:200]
 
-    # Секрет службы: создан юнитом, root 0400, пользователю недоступен.
+    # Секрет службы: создан юнитом, root 0600, пользователю недоступен.
     machine.succeed("test -s /var/lib/searx-secret/env")
-    assert machine.succeed("stat -c %a /var/lib/searx-secret/env").strip() == "600"
-    machine.fail("su alice -c 'cat /var/lib/searx-secret/env'")
+    assert machine.succeed("stat -c %U:%a /var/lib/searx-secret/env").strip() == "root:600"
+    machine.succeed("su alice -c 'test ! -r /var/lib/searx-secret/env'")
 
-    # web-search-mcp — настоящий MCP-сервер по stdio.
-    cmd = machine.succeed("cat /etc/web-search-mcp-command").strip()
-    req = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
-        "protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "t", "version": "0"}}})
-    lst = json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
-    ready = json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"})
-    out = machine.succeed(f"(echo '{req}'; echo '{ready}'; echo '{lst}'; sleep 3) | {cmd} 2>/dev/null")
-    replies = [json.loads(l) for l in out.splitlines() if l.startswith("{")]
-    tools = [t["name"] for r in replies for t in r.get("result", {}).get("tools", [])]
-    assert tools, f"web-search-mcp не отдал инструменты: {out[:300]}"
-    print("web-search-mcp, инструменты:", tools)
+    machine.succeed("timeout 30 ${client}/bin/python /etc/web-search-mcp-probe.py")
   '';
 }

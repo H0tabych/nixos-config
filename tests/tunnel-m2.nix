@@ -73,7 +73,9 @@ let
       config.sops.placeholder = lib.genAttrs (builtins.attrNames fixtures.client) (name: "<${name}>");
     };
 
-  relayXray = (variant.relayXray or (_: xrayM2.pkgs.unstable.xray)) xrayM2.pkgs;
+  # Обычно клиент и выход одной версии. Для проверки смешанной пары
+  # variant.relayXray выбирает другую версию только для выхода.
+  relayXray = (variant.relayXray or (_: xrayM2.config.system.build.tunnelXray)) xrayM2.pkgs;
 
   clientConfig =
     mode:
@@ -169,7 +171,7 @@ in
 pkgs.testers.runNixOSTest {
   name = "tunnel-m2${lib.optionalString (variant ? name) "-${variant.name}"}";
 
-  # Клиенту нужен overlay из nix-settings (pkgs.unstable), как на настоящем хосте.
+  # Клиент импортирует nix-settings со своим overlay, как на настоящем хосте.
   node.pkgsReadOnly = false;
 
   nodes = {

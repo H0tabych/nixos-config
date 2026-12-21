@@ -7,10 +7,8 @@
 # только плейсхолдеры (VPN-CLI-2). Конфиг маршрута direct без секретов лежит в
 # /nix/store; какой из двух взять — решает обёртка запуска по состоянию маршрута
 # (my.tunnel.route.stateFile, им владеет route-switch).
-# Пакет — из нестабильного канала (VPN-CLI-11, ARCH-14): в 26.05 версия 26.3.27, а
-# выход обновляется до версии с исправлениями безопасности, и расхождение версий
-# клиента и выхода — частая причина сбоев (VPN-CLI-12). Конфиг от версии не зависит,
-# откат на pkgs.xray — один атрибут (ADR-41).
+# VPN-CLI-11/12: при смене пакета проверяем M2 и совместимость с выходом.
+# Если стабильная версия не проходит гейт, достаточно заменить pkg на pkgs.unstable.xray.
 # Прокси-переменные графической сессии (NET-10, DOT-7) эта фича НЕ доставляет:
 # env-файл менеджера сессий принадлежит слоту session (session-hyprland), иначе
 # замена композитора (DESK-10) потребовала бы правки сетевой фичи (ARCH-16, SLOT-3).
@@ -48,7 +46,7 @@ in
       inherit (cfg) mode;
       m2 = mode == "m2";
       inherit (cfg.killswitch) mark;
-      pkg = pkgs.unstable.xray;
+      pkg = pkgs.xray;
       ph = name: config.sops.placeholder.${name};
       routes = import ./_tunnel-xray-routes.nix { inherit pkgs lib; };
 
@@ -144,7 +142,8 @@ in
       );
       boot.kernel.sysctl = lib.mkIf m2 { "net.ipv4.conf.all.src_valid_mark" = 1; };
 
-      # Конфиг direct публичен (секретов нет): тест tunnel-config проверяет его ядром.
+      # Тесты проверяют конфиги тем же ядром, которое запускает служба.
+      system.build.tunnelXray = pkg;
       system.build.tunnelXrayDirectConfig = directConfig;
 
       # Юнит, который route-switch перезапускает при смене маршрута (ADR-34).

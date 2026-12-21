@@ -95,7 +95,7 @@ def verdict(rc, output, answer):
 def self_test(work):
     # Берём библиотеки из того же flake.lock, что и у agents-tools. Сам агент не запускается.
     expr = """let
-      pkgs = (builtins.getFlake (toString ./.)).inputs.nixpkgs-unstable.legacyPackages.${builtins.currentSystem};
+      pkgs = (builtins.getFlake (toString ./.)).inputs.nixpkgs.legacyPackages.${builtins.currentSystem};
     in [ pkgs.deepseek-harness pkgs.nodejs_24 ]"""
     paths = subprocess.check_output(
         ["nix", "build", "--no-link", "--no-write-lock-file", "--print-out-paths",

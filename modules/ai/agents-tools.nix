@@ -5,10 +5,8 @@
 # моделей); «контролируемый» — режим `--controlled` того же агента, а не отдельный продукт
 # (`aider` удалён, R9.21). Всё знание о конкретном агенте — в адаптере (AI-AGT-9):
 # `_agents-tools-claude.nix`, `_agents-tools-codex.nix`, `_agents-tools-dsh.nix`; лаунчер
-# (`_agents-tools-launcher.nix`) общий. claude-code в nixpkgs-26.05 отстаёт —
-# точечно из pkgs.unstable (ARCH-14, прецедент nix-settings.nix). DeepSeek Harness в 26.05
-# нет, в unstable есть (0.2.1-rc.3, с обходом аддона `node-addon-require-builtin`) — берём
-# оттуда; собственной деривации нет (R9.18).
+# (`_agents-tools-launcher.nix`) общий. Все три пакета берём из стабильного nixpkgs
+# по корневому flake.lock (ARCH-14, AI-AGT-2).
 # R9.18, ADR-051: `dsh` ходит к DeepSeek напрямую, в родном протоколе (Anthropic Messages на
 # `api.deepseek.com/anthropic`), ключ провайдера — `DEEPSEEK_API_KEY` значением из файла фичи
 # agents-keys; модель и усилие рассуждения выбирает владелец в интерфейсе. Профили в `$DSH_HOME`
@@ -71,45 +69,19 @@ _: {
       };
       dshWebPortBase = osConfig.my.ai.gateway.portBase + 100;
 
-      # claude-code из unstable отстаёт от выпуска поставщика (2.1.317 при 2.1.323, ПРОВЕРЕНО
-      # 2026-11-13). Пакет берёт версию и сумму бинарника из аргумента `manifest` — подменяем
-      # только его (значения — manifest.zst.json выпуска 2.1.323). Закрепление отключается
-      # само, когда unstable догонит версию (ARCH-14, AI-AGT-2).
-      claudePin = {
-        version = "2.1.323";
-        platforms.linux-x64 = {
-          binary = "claude.zst";
-          checksum = "d5f85ac4e9b7ca95e6bbeeeaf05af7c20ff62ddd2a0f49b1f4a0699c30ab0686";
-        };
-      };
-      claudeBase = pkgs.unstable.claude-code;
-      claudeCode =
-        if
-          pkgs.stdenv.hostPlatform.system == "x86_64-linux"
-          && lib.versionOlder claudeBase.version claudePin.version
-        then
-          claudeBase.override { manifest = claudePin; }
-        else
-          claudeBase;
-      # Версия — из закреплённого unstable (ПРОВЕРИТЬ политику при каждом обновлении:
-      # `dsh --dump-config`, список записей в _agents-tools-dsh-policy.nix).
-      deepseekHarness = pkgs.unstable.deepseek-harness;
-
-      # Codex CLI: в 26.05 версия 0.146.0, в unstable — актуальная; точечно из unstable
-      # (ARCH-14, как у claude-code и dsh). Пакет — нативный Rust-бинарник, не npm.
-      codexCode = pkgs.unstable.codex;
-
-      # Политика Nix для dsh (поиск, телеметрия, менеджер плагинов) — в хранилище.
+      # ПРОВЕРИТЬ при обновлении dsh: записи профилей web и headless должны
+      # соответствовать политике в _agents-tools-dsh-policy.nix.
       dshPolicy = pkgs.callPackage ./_agents-tools-dsh-policy.nix { };
 
       # Адаптеры (AI-AGT-9): всё знание о конкретном агенте — в них, лаунчер общий.
       adapters = [
-        (pkgs.callPackage ./_agents-tools-claude.nix { inherit claudeCode; })
+        (pkgs.callPackage ./_agents-tools-claude.nix { claudeCode = pkgs.claude-code; })
         (pkgs.callPackage ./_agents-tools-dsh.nix {
-          inherit deepseekHarness dshPolicy;
+          deepseekHarness = pkgs.deepseek-harness;
+          inherit dshPolicy;
           webPortBase = dshWebPortBase;
         })
-        (pkgs.callPackage ./_agents-tools-codex.nix { inherit codexCode; })
+        (pkgs.callPackage ./_agents-tools-codex.nix { codexCode = pkgs.codex; })
       ];
 
       hostTool = pkgs.callPackage ./_agents-tools-host.nix {

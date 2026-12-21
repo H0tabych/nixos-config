@@ -8,10 +8,10 @@
 # Класс N, а не N+H (как в первой редакции таблицы §3): команду запускает шлюз — системная
 # служба с DynamicUser, пользовательского PATH у неё нет. Поэтому обёртка собирается здесь и
 # регистрируется как stdio-сервер шлюза (`my.ai.gateway.mcp.web-search`, AI-GW-14); ключам
-# агентов её разрешает хост (`my.ai.gateway.agents.<агент>.mcp`). Пакет `mcp-searxng` — из unstable (в 26.05 нет, ПРОВЕРЕНО `nix eval`, ARCH-14);
-# адрес службы он берёт из SEARXNG_INSTANCE_URL (ПРОВЕРЕНО по исходникам пакета).
+# агентов её разрешает хост (`my.ai.gateway.agents.<агент>.mcp`). Пакет `mcp-searxng`
+# берёт адрес службы из SEARXNG_URL.
 # Секрет службы (`server.secret_key`) — не секрет хоста: его генерирует при первом запуске
-# отдельный юнит в файл root 0400, а `environmentFile` подставляет в настройки (в sops его нет).
+# отдельный юнит в файл root 0600, а `environmentFile` подставляет в настройки (в sops его нет).
 # Зависимости: ai-facts (my.ai.search.*, my.ai.gateway.mcp) — схема my.*, состав — пресетом ml (ARCH-3).
 _: {
   flake.modules.nixos.web-search-searxng =
@@ -28,8 +28,8 @@ _: {
       mcp = pkgs.writeShellApplication {
         name = "web-search-mcp";
         text = ''
-          export SEARXNG_INSTANCE_URL="http://${search.host}:${toString search.port}"
-          exec ${lib.getExe pkgs.unstable.mcp-searxng} "$@"
+          export SEARXNG_URL="http://${search.host}:${toString search.port}"
+          exec ${lib.getExe pkgs.mcp-searxng} "$@"
         '';
       };
     in
