@@ -41,6 +41,10 @@ _: {
 
       reject = "reject with icmpx type admin-prohibited";
 
+      # VPN-KS-4/5: в обеих цепочках до разрешения LAN, иначе DNS и DoT
+      # от хоста или контейнера могут уйти через домашний маршрутизатор.
+      dnsRule = "meta l4proto { tcp, udp } th dport { 53, 853 } ${reject}";
+
       # Локальная сеть (VPN-RTE-4): принтеры, NAS, локальный инференс, контейнеры —
       # не через туннель никогда. Multicast и ff00::/8 — её служебный трафик:
       # обнаружение устройств и NDP (VPN-KS-2).
@@ -78,15 +82,10 @@ _: {
             # KS-2: сам клиент туннеля — по метке.
             meta mark ${toString cfg.killswitch.mark} accept
 
-            # Служебный трафик локальной сети: DHCP.
-            udp dport { 67, 68 } accept
+            # KS-2: запрос DHCPv4 клиента, включая продление аренды по unicast.
+            meta nfproto ipv4 udp sport 68 udp dport 67 accept
 
-            # KS-5: DNS и DoT мимо туннеля режутся ДО общего разрешения
-            # локальной сети — иначе запросы утекают через домашний
-            # маршрутизатор. Порядок правил здесь и есть смысл KS-5.
-            meta l4proto { tcp, udp } th dport 53 ${reject}
-            meta l4proto { tcp, udp } th dport 853 ${reject}
-
+            ${dnsRule}
             ${lanRules}
             ${ipv6Rule}
 
@@ -102,8 +101,8 @@ _: {
 
             oifname "${tunnelLink}" accept
             ${allowedRule}
-            meta l4proto { tcp, udp } th dport 53 ${reject}
 
+            ${dnsRule}
             ${lanRules}
             ${ipv6Rule}
             ${reject}
