@@ -26,8 +26,7 @@
         }
       ];
 
-      # STO-3: systemd в initrd — явно, не только дефолт релиза (риск R-05).
-      boot.initrd.systemd.enable = true;
+      # STO-3: с 26.11 NixOS собирает initrd только с systemd.
       boot.loader.systemd-boot.enable = true;
       boot.loader.efi.canTouchEfiVariables = true;
       # STO-9: ограничение числа поколений в загрузчике (вторая половина правила,

@@ -8,6 +8,9 @@
 _: {
   flake.modules.nixos.firewall = _: {
     networking.firewall.enable = true;
+    # ADR-41: в M2 метка восстанавливается до проверки входного интерфейса.
+    # С 26.11 значение по умолчанию «loose» эту проверку пропускает.
+    networking.firewall.checkReversePath = "strict";
     networking.nftables.enable = true;
   };
 }

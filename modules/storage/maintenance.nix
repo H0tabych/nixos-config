@@ -25,6 +25,9 @@ _: {
         }
       ];
 
+      # В 26.11 autoScrub создаёт шаблон btrfs-scrub@ и включает таймер
+      # для каждой указанной точки монтирования. Persistent наверстает пропуск.
+      # Имя экземпляра в конфигурации не дублируем.
       services.btrfs.autoScrub = {
         enable = true;
         fileSystems = [ "/" ];
@@ -32,11 +35,5 @@ _: {
         # в единицы минут, чаще смысла нет.
         interval = "monthly";
       };
-
-      # Привязку к питанию (ConditionACPower) не добавляем: имя юнита autoScrub
-      # собирает сама как btrfs-scrub-<escapeSystemdPath путь> — это её
-      # внутренняя деталь, и завязываться на неё значило бы ломаться при её
-      # смене. Suspend scrub не блокирует: сгенерированный юнит объявлен
-      # conflicts с sleep.target, а Persistent = true наверстает пропуск.
     };
 }

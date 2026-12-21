@@ -88,7 +88,7 @@
         package = pkg;
         inherit (inference) host;
         inherit (inference) port;
-        models = inference.modelsDir;
+        inherit (inference) modelsDir;
         loadModels = lib.attrValues roles;
         environmentVariables = {
           OLLAMA_KEEP_ALIVE = inference.keepAlive;

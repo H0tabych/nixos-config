@@ -1,14 +1,9 @@
 # Фича: mcp-jira · Слот: — · Домен: ai · Классы: N · Для: хоста с ml
 # Контракт: AI-GW-14 (инструменты с секретом запускает шлюз под своей учётной записью; агент
 # токена не получает), AI-CTX-5 (загрузки кода из сети во время работы нет), AI_SUBSYSTEM.md §3.
-# Сервер трекера задач — `mcp-atlassian`: в nixpkgs его нет ни в 26.05, ни в unstable
-# (ПРОВЕРЕНО `nix eval`/`nix search`, 2026-11-14), раньше запускался `uvx mcp-atlassian@latest`
-# из сети. Вход шаблонного типа с фиксированной версией (AI-CTX-5): готовые колёса PyPI с
-# зафиксированным хэшем, зависимости — из nixpkgs. Версия 0.23.1 (2026-08-19) — последняя,
-# чьи требования отличаются от nixpkgs 26.05 лишь минимальными версиями `fastmcp` (3.2.4 против
-# 3.2.3), `mcp` (1.27 против 1.26), `fakeredis` (<2.35 против 2.36), поэтому ограничения версий
-# сняты (`pythonRelaxDeps`); работоспособность ПРОВЕРЕНА запуском по stdio (initialize,
-# tools/list — 63 инструмента) 2026-11-14. Заглушки типов (`types-*`) в рантайме не нужны.
+# Сервер трекера задач — `mcp-atlassian`. В nixpkgs 26.11 его нет, поэтому пакуем
+# колёса PyPI с фиксированными хэшами (AI-CTX-5). Совместимость с зависимостями
+# проверяют сборка и tests/mcp-jira.nix (initialize и tools/list через stdio).
 # Серверу нужен адрес (`my.ai.gateway.mcp.jira.env.JIRA_URL` — задаёт хост, это адрес во
 # внутренней сети) и личный токен (файл от домашнего каталога `secretHomeFile` либо sops
 # `ai.gateway.mcpToken.jira`; читает обёртка шлюза).
@@ -18,7 +13,9 @@ _: {
   flake.modules.nixos.mcp-jira =
     { config, pkgs, ... }:
     let
-      py = pkgs.python3Packages;
+      # mcp-atlassian 0.23.1 и fastmcp-slim требуют MCP 1.x. Одна версия для
+      # всего графа зависимостей этого сервера, включая транзитивные зависимости.
+      py = pkgs.python3Packages.overrideScope (_final: prev: { mcp = prev.mcp_1; });
       wheel =
         pname: version: sha256:
         py.fetchPypi {
@@ -27,6 +24,18 @@ _: {
           dist = "py3";
           python = "py3";
         };
+
+      # mcp-atlassian требует >=2.32.1 и <2.35, в nixpkgs 26.11 уже 2.37.
+      fakeRedis = py.buildPythonPackage {
+        pname = "fakeredis";
+        version = "2.34.1";
+        format = "wheel";
+        src = wheel "fakeredis" "2.34.1" "0107ec99d48913e7eec2a5e3e2403d1bd5f8aa6489d1a634571b975289c48f12";
+        dependencies = [
+          py.redis
+          py.sortedcontainers
+        ];
+      };
 
       markdownToConfluence = py.buildPythonPackage {
         pname = "markdown-to-confluence";
@@ -45,7 +54,6 @@ _: {
           requests
           truststore
         ];
-        pythonRelaxDeps = true;
         doCheck = false;
       };
 
@@ -63,7 +71,6 @@ _: {
             beautifulsoup4
             cachetools
             click
-            fakeredis
             fastmcp
             httpx
             keyring
@@ -83,8 +90,12 @@ _: {
             urllib3
             uvicorn
           ])
-          ++ [ markdownToConfluence ];
-        pythonRelaxDeps = true;
+          ++ py.requests.optional-dependencies.socks
+          ++ [
+            fakeRedis
+            markdownToConfluence
+          ];
+        # Заглушки типов для статической проверки в рантайме не нужны.
         pythonRemoveDeps = [
           "types-cachetools"
           "types-python-dateutil"
