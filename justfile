@@ -94,6 +94,11 @@ agents-bench agent *args:
 agents-bench-run *args:
     bash scripts/agents-bench-run.sh {{ args }}
 
+# R9.9, AI-A17. На хосте — один платный запрос с тестовой картинкой.
+# Режим self-test проверяет адаптер с локальной заглушкой, без обращения к провайдеру.
+g9-dsh-image mode="live":
+    nix shell --no-write-lock-file --inputs-from . nixpkgs#python3 --command python3 scripts/g9-dsh-image.py {{quote(mode)}}
+
 # SEC-9: pre-commit сканер секретов. Однократно на клон; devshell этого не делает
 # (AI-SBX-7: shellHook, переписывавший core.hooksPath, обходил защиту метаданных git).
 hooks:
