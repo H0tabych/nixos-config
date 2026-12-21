@@ -12,6 +12,9 @@
     {
       devShells.${system}.default = pkgs.mkShell {
         packages = [
+          # Обёртка clangd из clang-tools знает пути к заголовкам C++.
+          # Она должна идти раньше одноимённого бинарника из clang.
+          pkgs.clang-tools
           pkgs.clang
           pkgs.gcc
           pkgs.cmake
