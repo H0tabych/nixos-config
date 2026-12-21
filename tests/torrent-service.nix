@@ -24,7 +24,7 @@ pkgs.testers.runNixOSTest {
     my.host = {
       name = "torrent-service-fixture";
       class = "vm";
-      stateVersion = "26.05";
+      stateVersion = "26.11";
       users = [ ];
     };
 

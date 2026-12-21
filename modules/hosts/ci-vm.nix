@@ -24,7 +24,7 @@ in
     my.host = {
       name = "ci-vm";
       class = "vm";
-      stateVersion = "26.05";
+      stateVersion = "26.11";
       users = [ ];
     };
   };

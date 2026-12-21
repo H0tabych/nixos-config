@@ -36,7 +36,7 @@ in
       name = "CHANGE_ME";
       class = "laptop";
       # HOST-5: релиз установщика; не обязан совпадать с каналом пакетов.
-      stateVersion = "26.05";
+      stateVersion = "26.11";
       users = [ ];
 
       # Факты железа заполняются по docs/hosts/<имя>.md (R0.5).

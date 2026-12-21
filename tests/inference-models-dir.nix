@@ -28,7 +28,7 @@ pkgs.testers.runNixOSTest {
     my.host = {
       name = "inference-models-dir-fixture";
       class = "vm";
-      stateVersion = "26.05";
+      stateVersion = "26.11";
       gpu.compute = "none";
     };
     my.ai.inference.keepAlive = "5m";

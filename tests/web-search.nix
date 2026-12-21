@@ -31,7 +31,7 @@ pkgs.testers.runNixOSTest {
       my.host = {
         name = "web-search-fixture";
         class = "vm";
-        stateVersion = "26.05";
+        stateVersion = "26.11";
         users = [ ];
       };
 

@@ -195,7 +195,7 @@ pkgs.testers.runNixOSTest {
         my.host = {
           name = "tunnel-m2-fixture";
           class = "vm";
-          stateVersion = "26.05";
+          stateVersion = "26.11";
           users = [ ];
         };
         my.tunnel = tunnelOptions "m2";

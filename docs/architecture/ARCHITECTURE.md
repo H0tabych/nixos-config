@@ -770,7 +770,7 @@ let n = config.flake.modules.nixos; in {
 |---|---|---|
 | `sgms-laptop` | `laptop` | Intel Core i5-10300H + NVIDIA GeForce GTX 1650 (Turing, sm_75), 24 ГБ RAM, SSD 512 ГБ; гибридная графика |
 
-Параметры окружения: локаль `en_US.UTF-8` + форматы `ru_RU.UTF-8`; часовой пояс `Europe/Moscow`; раскладки `us,ru`, переключение Alt+Shift. `stateVersion` — по факту установки (HOST-5). Объём VRAM — по данным владельца (проверено) → `my.host.gpu.vramGiB`.
+Параметры окружения: локаль `en_US.UTF-8` + форматы `ru_RU.UTF-8`; часовой пояс `Europe/Moscow`; раскладки `us,ru`, переключение Alt+Shift. Версия при установке — 26.05. В [R9.12](../runbook/acceptance.md#r912) `stateVersion` системы и Home Manager поднята до 26.11 после сравнения сборок (HOST-5). Объём VRAM — по данным владельца (проверено) → `my.host.gpu.vramGiB`.
 
 ### A.3 Реализации слотов
 

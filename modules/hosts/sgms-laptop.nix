@@ -34,8 +34,8 @@ in
     my.host = {
       name = "sgms-laptop";
       class = "laptop";
-      # Релиз установщика по R0.1; не обязан совпадать с каналом пакетов (HOST-5).
-      stateVersion = "26.05";
+      # Установка 26.05. В R9.12 проверены сборки системы и HM с обеими версиями (HOST-5).
+      stateVersion = "26.11";
       users = [ "sgm" ];
 
       gpu = {
