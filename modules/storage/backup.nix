@@ -4,12 +4,9 @@
 # Владеет расписанием снимков, политикой хранения и монтированием верхнего
 # уровня btrfs, нужного для работы со подтомами (Приложение A ROADMAP).
 #
-# Два слоя одним конфигом — штатный приём btrbk (snapshotOnly: «useful when you
-# want to manually backup to an external drive that might not always be
-# connected»): таймер делает ТОЛЬКО снимки и никогда не трогает внешнюю цель,
-# а копия снимается вручную, когда носитель подключён:
-#   sudo btrbk -c /etc/btrbk/system.conf resume
-# Процедура и проверка восстановления — docs/runbook.md (STO-8, A11).
+# В btrbk 0.32.7 даже snapshot читает target и при недоступном диске пропускает
+# ротацию. У таймера нет target. Внешняя копия — ручной resume по external.conf.
+# Процедура и проверка восстановления — docs/runbook/storage.md (STO-8, A11).
 #
 # Что входит: подтома rootfs (вместе с /etc/ssh — источник age-ключа sops, SEC-13)
 # и home (включая ~/.config/sops/age). Что НЕ входит: подтом data
@@ -37,6 +34,23 @@ _: {
         "rootfs"
         "home"
       ];
+
+      # Таймер и ручная передача используют одни и те же снимки. Во время
+      # передачи локальная ротация не должна удалять её исходный подтом.
+      lockFile = "/run/btrbk-system.lock";
+      localSettings = {
+        lockfile = lockFile;
+        timestamp_format = "long";
+        snapshot_preserve_min = "2d";
+        snapshot_preserve = "14d 8w";
+        volume.${topLevel} = {
+          snapshot_dir = "snapshots";
+          # На машине с btrbk 0.32.7 onchange без предыдущего снимка
+          # завершался с кодом 0 и оставлял каталог снимков пустым.
+          snapshot_create = "always";
+          subvolume = lib.genAttrs snapshotted (_: { });
+        };
+      };
 
       # Подтом, на котором лежит каталог: монтирование с самым длинным совпадающим префиксом.
       # null — подсистемы ML на хосте нет, проверять нечего.
@@ -92,44 +106,24 @@ _: {
         options = topLevelOptions;
       };
 
-      services.btrbk.instances.system = {
-        onCalendar = "daily";
-        # Таймер — только снимки; внешняя цель ниже используется ручным `resume`.
-        snapshotOnly = true;
-
-        settings = {
-          # Несколько снимков в сутки различимы по времени, а не только по дате.
-          timestamp_format = "long";
-
-          # Хранение локальных снимков (срок — часть бюджета ёмкости, STO-11).
-          snapshot_preserve_min = "2d";
-          snapshot_preserve = "14d 8w";
-
-          # Во внешней копии держим дольше: это слой от потери диска.
-          target_preserve_min = "latest";
-          target_preserve = "30d 12w 12m";
-
-          volume.${topLevel} = {
-            # Подтом /snapshots зарезервирован в layout именно под это (STO-9).
-            snapshot_dir = "snapshots";
-            target = "/mnt/backup/${config.my.host.name}";
-            # "onchange" сравнивает generation подтома с ПОСЛЕДНИМ снимком —
-            # при первом запуске последнего снимка нет, и btrbk 0.32.7 в этом
-            # случае ничего не создаёт (проверено на машине: таймер отработал
-            # с exit 0, каталог snapshots остался пустым). "always" гарантирует
-            # первый снимок и не плодит проблему дальше — ценой снимка раз в
-            # сутки даже без изменений, что для `home`/`rootfs` пренебрежимо.
-            snapshot_create = "always";
-
-            subvolume = lib.genAttrs snapshotted (_: { });
+      systemd.tmpfiles.rules = [ "f ${lockFile} 0600 btrbk btrbk -" ];
+      services.btrbk.instances = {
+        system = {
+          onCalendar = "daily";
+          snapshotOnly = true;
+          settings = localSettings;
+        };
+        external = {
+          onCalendar = null;
+          settings = lib.recursiveUpdate localSettings {
+            volume.${topLevel}.target = "/mnt/backup/${config.my.host.name}";
+            target_preserve_min = "latest";
+            target_preserve = "30d 12w 12m";
           };
         };
       };
 
-      # btrbk возвращает 10 ("backup abort"), если цель недостижима — даже в
-      # режиме snapshot, где это ожидаемо (носитель подключается руками, см.
-      # комментарий выше): сами снимки при этом создаются успешно. Без этого
-      # systemd каждый день без диска отмечает юнит как failed.
-      systemd.services."btrbk-system".serviceConfig.SuccessExitStatus = [ 10 ];
+      # Нужен только конфиг для resume. Штатный юнит выполнил бы полный run.
+      systemd.services.btrbk-external.enable = false;
     };
 }
