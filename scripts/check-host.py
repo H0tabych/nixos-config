@@ -419,6 +419,31 @@ def memory():
     return "PASS", metrics
 
 
+def oom_details(entry):
+    # Дополняем уже установленный FAIL. Недоступный журнал не отменяет счётчик ядра.
+    if not entry.get("oom_kills"):
+        return
+    pattern = (r"^(Out of memory(?: \(oom_kill_allocating_task\))?|Memory cgroup out of memory)"
+               r": Killed process [0-9]+ \((.{1,64})\) total-vm:[0-9]+kB, anon-rss:([0-9]+)kB,")
+    try:
+        # Только последняя строка о завершении процесса, без дампа задач и путей cgroup.
+        raw = run("journalctl", "--system", "-b", "-k", "--no-pager", "-q", "-n", "1",
+                  "--grep=" + pattern, "-o", "json", "--output-fields=MESSAGE")
+        row = json.loads(raw)
+        match = re.match(pattern, row["MESSAGE"])
+        if not match:
+            raise Unavailable
+        stamp = dt.datetime.fromtimestamp(int(row["__REALTIME_TIMESTAMP"]) // 1_000_000, dt.timezone.utc)
+        entry["last_oom"] = {
+            "time": stamp.astimezone().isoformat(timespec="seconds"),
+            "scope": "memcg" if match[1] == "Memory cgroup out of memory" else "system",
+            "victim": match[2] if match[2] in MEMORY_PROCESSES else "other",
+            "anon_mib": int(match[3]) // 1024,
+        }
+    except (Unavailable, OSError, subprocess.TimeoutExpired, ValueError, KeyError, TypeError, OverflowError):
+        entry["oom_details_unavailable"] = True
+
+
 def pressure():
     psi = {}
     for line in Path("/proc/pressure/memory").read_text().splitlines():
@@ -584,6 +609,7 @@ def collect():
     probe(report, "root", storage, "/")
     probe(report, "esp", storage, "/boot")
     probe(report, "memory", memory)
+    oom_details(report["memory"])
     probe(report, "pressure", pressure)
     probe(report, "consumers", consumers)
     user = pwd.getpwuid(os.getuid()).pw_name
@@ -642,6 +668,32 @@ def self_test():
             assert (actual, details.get("reason")) == (status, reason)
             assert details["swap_free_kib"] == free
             assert details["mib"]["SwapUsed"] == (total - free) // 1024
+
+    with patch(__name__ + ".run") as query:
+        oom_details({"oom_kills": 0})
+        query.assert_not_called()
+    for prefix, scope, name, victim in (
+        ("Out of memory", "system", "MainThread", "MainThread"),
+        ("Out of memory (oom_kill_allocating_task)", "system", "nix", "nix"),
+        ("Memory cgroup out of memory", "memcg", "private", "other"),
+    ):
+        msg = (f"{prefix}: Killed process 123456 ({name}) total-vm:12345678kB, "
+               "anon-rss:8192kB, file-rss:4kB, shmem-rss:0kB, UID:123456")
+        raw = json.dumps({"MESSAGE": msg, "__REALTIME_TIMESTAMP": "1797937200123456"})
+        entry = {"status": "FAIL", "oom_kills": 1}
+        with patch(__name__ + ".run", return_value=raw) as query:
+            oom_details(entry)
+            args = query.call_args.args
+            assert "-b" in args and "-k" in args and any(a.startswith("--grep=") for a in args)
+        event = entry["last_oom"]
+        assert (event["scope"], event["victim"], event["anon_mib"]) == (scope, victim, 8)
+        assert dt.datetime.fromisoformat(event["time"]).timestamp() == 1797937200
+        assert "private" not in json.dumps(entry) and "123456" not in json.dumps(entry)
+    for bad in (Unavailable(), subprocess.TimeoutExpired("journalctl", 8), "", '{"MESSAGE":"private"}'):
+        entry = {"status": "FAIL", "oom_kills": 1}
+        with patch(__name__ + ".run", side_effect=[bad]):
+            oom_details(entry)
+        assert entry == {"status": "FAIL", "oom_kills": 1, "oom_details_unavailable": True}
 
     def process(name, rss, anon, swap, pid="1", parent="0"):
         path = MagicMock()
@@ -843,6 +895,16 @@ def main():
             print(status, *sorted(name for name, item in report.items() if item["status"] == status))
     if report["memory"].get("reason") == "low-swap":
         print(f"low-swap — свободно {report['memory']['swap_free_kib']} КиБ swap")
+    if report["memory"].get("oom_kills"):
+        mem = report["memory"]
+        print(f"oom-kill — за текущую загрузку {mem['oom_kills']}, "
+              f"сейчас доступно {mem['mib']['MemAvailable']} МиБ RAM, "
+              f"свободно {mem['mib']['SwapFree']} МиБ swap")
+        if event := mem.get("last_oom"):
+            print(f"Последняя запись OOM — {event['time']}, {event['scope']}, "
+                  f"{event['victim']}, анонимная RAM {event['anon_mib']} МиБ")
+        else:
+            print("Подробности OOM в журнале ядра недоступны.")
     print(path)
     return int(bool(counts["FAIL"]))
 
