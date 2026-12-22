@@ -24,6 +24,9 @@
     {
       devShells.${system}.default = pkgs.mkShell {
         packages = [ pkgs.cudaPackages.cudatoolkit ];
+        # При ручной линковке нет фазы fixup. Статический CUDA Runtime
+        # открывает libcuda.so.1 из драйвера хоста через dlopen.
+        NVCC_APPEND_FLAGS = "-Xlinker=-rpath,${pkgs.addDriverRunpath.driverLink}/lib";
       };
     };
 }
