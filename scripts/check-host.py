@@ -11,6 +11,7 @@ import pwd
 import re
 import stat
 import subprocess
+import sys
 import tempfile
 import time
 
@@ -453,29 +454,52 @@ def pressure():
     return ("WARN" if psi["full"] > 0 else "PASS"), {"stall_percent_60s": psi}
 
 
-def main_thread_parents(threads, lineage):
-    # Две ступени позволяют отличить MCP-серверы разных клиентов.
-    # PID нужны только для сопоставления записей одного обхода /proc.
-    groups = {}
+def thread_usage(threads, lineage, codex, terminal_pids):
+    # Сначала складываем КиБ, чтобы не терять доли МиБ у отдельных процессов.
+    def summary(rows):
+        return {"processes": len(rows), "anon_mib": sum(a for a, _ in rows) // 1024,
+                "swap_mib": sum(s for _, s in rows) // 1024,
+                "max_swap_mib": max((s for _, s in rows), default=0) // 1024}
+
+    groups, by_instance = {}, {pid: [] for pid in codex}
     for parent, anon, swap in threads:
         name, ancestor = lineage.get(parent, ("unknown", None))
         client = lineage.get(ancestor, ("unknown", None))[0]
-        group = groups.setdefault((name, client), Counter())
-        group["processes"] += 1
-        group["anon"] += anon
-        group["swap"] += swap
-        group["max_swap"] = max(group["max_swap"], swap)
-    return [{"parent": parent, "grandparent": ancestor, "processes": values["processes"],
-             "anon_mib": values["anon"] // 1024, "swap_mib": values["swap"] // 1024,
-             "max_swap_mib": values["max_swap"] // 1024}
-            for (parent, ancestor), values in sorted(groups.items())]
+        groups.setdefault((name, client), []).append((anon, swap))
+        if name == "mcp-language-se" and ancestor in by_instance:
+            by_instance[ancestor].append((anon, swap))
+
+    parents = [{"parent": name, "grandparent": client, **summary(rows)}
+               for (name, client), rows in sorted(groups.items())]
+    instances = []
+    for pid, rows in by_instance.items():
+        anon, swap = codex[pid]
+        instances.append((pid, {"anon_mib": anon // 1024, "swap_mib": swap // 1024,
+                                "main_threads": summary(rows)}))
+    instances.sort(key=lambda pair: (pair[1]["main_threads"]["swap_mib"],
+                                     pair[1]["main_threads"]["anon_mib"]), reverse=True)
+    # Список для терминала отделён от данных, которые получит save().
+    if terminal_pids is not None:
+        terminal_pids.extend(pid for pid, _ in instances)
+    return {"main_thread_parents": parents, "codex_instances": [row for _, row in instances]}
 
 
-def consumers():
+def show_codex_instances(instances, pids):
+    if not instances or not sys.stdout.isatty():
+        return
+    print("Память в МиБ (анонимная RAM / swap)")
+    for pid, row in zip(pids, instances, strict=True):
+        group = row["main_threads"]
+        print(f"Codex PID {pid} — {row['anon_mib']} / {row['swap_mib']}   "
+              f"MainThread через MCP ({group['processes']}) — {group['anon_mib']} / {group['swap_mib']}   "
+              f"максимум swap одного процесса — {group['max_swap_mib']}")
+
+
+def consumers(terminal_pids=None):
     # Только status. Не читаем аргументы, окружение и пути программ.
     rss, anon, swap, counts = Counter(), Counter(), Counter(), Counter()
     largest_other = largest_other_swap = 0
-    lineage, threads = {}, []
+    lineage, threads, codex = {}, [], {}
     for path in Path("/proc").glob("[0-9]*/status"):
         try:
             fields = dict(line.split(":", 1) for line in path.read_text(errors="replace").splitlines()
@@ -490,6 +514,8 @@ def consumers():
             continue
         if name == "MainThread":
             threads.append((parent, anonymous, swapped))
+        elif name == "codex":
+            codex[path.parent.name] = (anonymous, swapped)
         if name not in MEMORY_PROCESSES:
             name = "other"
             largest_other = max(largest_other, resident)
@@ -508,7 +534,7 @@ def consumers():
     metrics = {"rss_mib": top(rss), "anon_mib": top(anon), "swap_mib": top(swap)}
     names = set().union(*metrics.values())
     return "PASS", {**metrics, "processes": {k: counts[k] for k in sorted(names)},
-                    "main_thread_parents": main_thread_parents(threads, lineage),
+                    **thread_usage(threads, lineage, codex, terminal_pids),
                     "largest_other_mib": largest_other // 1024,
                     "largest_other_swap_mib": largest_other_swap // 1024}
 
@@ -601,7 +627,7 @@ def generation():
     return ("PASS" if all(metrics.values()) else "WARN"), metrics
 
 
-def collect():
+def collect(terminal_pids=None):
     report = {}
     probe(report, "gpu", graphics)
     probe(report, "bluetooth", adapters)
@@ -611,7 +637,7 @@ def collect():
     probe(report, "memory", memory)
     oom_details(report["memory"])
     probe(report, "pressure", pressure)
-    probe(report, "consumers", consumers)
+    probe(report, "consumers", consumers, terminal_pids)
     user = pwd.getpwuid(os.getuid()).pw_name
     for scope in ("system", "user"):
         names = {label.format(user=user): label.replace("{user}", "user") for label in units(scope == "user")}
@@ -713,6 +739,7 @@ def self_test():
         assert details["anon_mib"] == {"other": 2, "nix": 1}
         assert details["swap_mib"] == {"nix": 9, "other": 5}
         assert details["largest_other_mib"] == 3 and details["largest_other_swap_mib"] == 4
+        assert details["codex_instances"] == []
         assert "private" not in json.dumps(details) and "hidden" not in json.dumps(details)
     paths = [process("MainThread", 0, 0, 4096, "10005", "10002"),
              process("MainThread", 1024, 1024, 2048, "10004", "10002"),
@@ -726,6 +753,37 @@ def self_test():
                          "anon_mib": 1, "swap_mib": 6, "max_swap_mib": 4}
         assert unknown["parent"] == "other" and unknown["grandparent"] == "unknown"
         assert "private" not in json.dumps(details) and "1000" not in json.dumps(details)
+    # Второй клиент с двумя MCP, третий без потоков. Не смешивать с чужими
+    # MainThread, даже если у них совпадает имя одного из предков.
+    paths.extend([process("codex", 2048, 1024, 3072, "20001"),
+                  process("mcp-language-se", 0, 0, 0, "20002", "20001"),
+                  process("mcp-language-se", 0, 0, 0, "20003", "20001"),
+                  process("MainThread", 512, 512, 8192, "20004", "20002"),
+                  process("MainThread", 512, 512, 1024, "20005", "20003"),
+                  process("codex", 1024, 1024, 0, "30001"),
+                  process("private", 0, 0, 0, "30002", "30001"),
+                  process("MainThread", 0, 0, 16384, "30003", "30002"),
+                  process("mcp-language-se", 0, 0, 0, "40002", "40001"),
+                  process("MainThread", 0, 0, 32768, "40003", "40002")])
+    pids = []
+    with patch.object(Path, "glob", return_value=paths):
+        _, details = consumers(pids)
+    instances = details["codex_instances"]
+    assert pids == ["20001", "10001", "30001"]
+    assert instances[0] == {"anon_mib": 1, "swap_mib": 3,
+                            "main_threads": {"processes": 2, "anon_mib": 1, "swap_mib": 9, "max_swap_mib": 8}}
+    assert [row["main_threads"]["swap_mib"] for row in instances] == [9, 6, 0]
+    assert instances[2]["main_threads"]["processes"] == 0
+    encoded = json.dumps(details)
+    assert "private" not in encoded and not any(p.parent.name in encoded for p in paths)
+    with patch.object(sys, "stdout") as output:
+        output.isatty.return_value = False
+        show_codex_instances(instances, pids)
+        output.write.assert_not_called()
+        output.isatty.return_value = True
+        show_codex_instances(instances, pids)
+        lines = "".join(call.args[0] for call in output.write.call_args_list).splitlines()
+        assert "PID 20001" in lines[1] and "1 / 9" in lines[1] and "PID 10001" in lines[2]
     with patch.object(Path, "glob", return_value=[gone]):
         result = {}
         probe(result, "consumers", consumers)
@@ -883,7 +941,8 @@ def main():
     if os.getuid() == 0 or Path("/proc/1/comm").read_text().strip() != "systemd":
         parser.error("нужен обычный терминал хоста от пользователя, вне песочницы")
     os.umask(0o077)
-    report = collect()
+    terminal_pids = []
+    report = collect(terminal_pids)
     try:
         path = save(report)
     except (OSError, Unavailable):
@@ -905,6 +964,7 @@ def main():
                   f"{event['victim']}, анонимная RAM {event['anon_mib']} МиБ")
         else:
             print("Подробности OOM в журнале ядра недоступны.")
+    show_codex_instances(report["consumers"].get("codex_instances", []), terminal_pids)
     print(path)
     return int(bool(counts["FAIL"]))
 
