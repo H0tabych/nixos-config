@@ -1,0 +1,4 @@
+{
+  "include": ["scripts", "templates/python"],
+  "exclude": ["**/result", "**/result-*", "**/.*", "**/__pycache__", "**/node_modules"]
+}

@@ -53,6 +53,7 @@ nixos-config/
 ├── flake.nix              # inputs + mkFlake; логики нет
 ├── flake.lock             # в git; обновление осознанное (OPS-3)
 ├── justfile               # единая точка входа для людей и CI
+├── pyrightconfig.json     # границы анализа Python в этом репозитории (ADR-55)
 ├── README.md              # ≤ 60 строк: что это, ссылка на docs/README.md
 ├── .envrc                 # use flake — оболочка разработки репозитория
 ├── .editorconfig
@@ -537,7 +538,7 @@ unenc=$(grep -L '^sops:' secrets/*.yaml secrets/*/*.yaml 2>/dev/null)
 
 ```
 nixos-config/
-├── flake.nix  flake.lock  justfile  README.md
+├── flake.nix  flake.lock  justfile  pyrightconfig.json  README.md
 ├── .envrc  .editorconfig  .gitignore  .gitleaks.toml  .sops.yaml
 ├── AGENTS.md  CLAUDE.md
 ├── .agents/                  skills/{step,gate,rule,run-nixos-config}/SKILL.md
