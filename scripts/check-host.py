@@ -102,6 +102,9 @@ def unit_result(props, label) -> tuple[str, dict[str, bool | int | str]]:
             metrics["exit"] = int(props["ExecMainStatus"])
         return "FAIL", metrics
     oneshot = label == "ollama-model-loader.service" or label.removesuffix(".service") in TIMERS
+    if oneshot and active == "active":
+        # У scrub Type=simple. Активность не подтверждает завершение задания.
+        return "WARN", {**metrics, "reason": "in-progress"}
     if oneshot and active == "inactive":
         if not int(props.get("ExecMainExitTimestampMonotonic", 0)):
             return "SKIP", {"reason": "not-run-this-boot"}
@@ -116,6 +119,15 @@ def unit_result(props, label) -> tuple[str, dict[str, bool | int | str]]:
         return "WARN", metrics
     elif active != "active":
         return "FAIL", metrics
+    if label == "tunnel-xray.service":
+        # M2-6. Проверяем эффективные свойства, не сохраняем содержимое юнита.
+        required = ("DynamicUser", "NoNewPrivileges", "AmbientCapabilities", "CapabilityBoundingSet")
+        if any(key not in props for key in required):
+            return "WARN", {**metrics, "reason": "properties-unavailable"}
+        metrics["restricted"] = (props["DynamicUser"] == props["NoNewPrivileges"] == "yes"
+                                 and props["AmbientCapabilities"] == props["CapabilityBoundingSet"] == "cap_net_admin")
+        if not metrics["restricted"]:
+            return "FAIL", metrics
     return ("WARN" if restarts else "PASS"), metrics
 
 
@@ -151,7 +163,7 @@ def blueman(props, xdg):
     if not metrics["pairing_agent"] or props.get("ActiveState") == "failed":
         return "FAIL", metrics
     # Штатный выход второго экземпляра не означает, что агент сопряжения исчез.
-    if owner != "home-manager" or metrics["xdg_loaded"] or metrics["xdg_active"]:
+    if owner != "home-manager" or metrics["xdg_loaded"] or metrics["xdg_active"] or metrics["auto_connect"]:
         return "WARN", metrics
     return status, metrics
 
@@ -173,12 +185,8 @@ def adapters():
     return "PASS", flags
 
 
-def systemd(report, scope, names):
-    command = ["systemctl", "--" + scope, "--no-pager"]
-    failed = run(*command, "--failed", "--plain", "--no-legend", "list-units").splitlines()
-    fields = "Id,LoadState,ActiveState,Result,NRestarts,ExecMainStatus,ExecMainExitTimestampMonotonic,MainPID"
-    extra = [XDG_APPLET] if APPLET in names else []
-    output = run(*command, "show", "--property=" + fields, *names, *extra)
+def unit_properties(scope, fields, names):
+    output = run("systemctl", "--" + scope, "--no-pager", "show", "--property=" + fields, *names)
     records = {}
     for block in output.strip().split("\n\n"):
         props = dict(line.split("=", 1) for line in block.splitlines() if "=" in line)
@@ -186,12 +194,48 @@ def systemd(report, scope, names):
             records[props["Id"]] = props
     if not records:
         raise Unavailable
+    return records
+
+
+def systemd(report, scope, names):
+    failed = run("systemctl", "--" + scope, "--no-pager", "--failed", "--plain", "--no-legend",
+                 "list-units").splitlines()
+    fields = "Id,LoadState,ActiveState,Result,NRestarts,ExecMainStatus,ExecMainExitTimestampMonotonic,MainPID"
+    if "tunnel-xray.service" in names:
+        fields += ",DynamicUser,NoNewPrivileges,AmbientCapabilities,CapabilityBoundingSet"
+    extra = [XDG_APPLET] if APPLET in names else []
+    records = unit_properties(scope, fields, [*names, *extra])
     for name, label in names.items():
         if name == APPLET:
             probe(report, scope + "/" + label, blueman, records.get(name, {}), records.get(XDG_APPLET, {}))
         else:
             probe(report, scope + "/" + label, unit_result, records.get(name, {}), label)
     return verdict(not failed, failed_count=len(failed))
+
+
+def sleep_setup():
+    # Только читаем граф systemd. Успех здесь не заменяет проверку сна на ноутбуке.
+    combined = "systemd-suspend-then-hibernate.service"
+    prepare = "nvidia-suspend-then-hibernate.service"
+    resume = "nvidia-resume.service"
+    pre = "inference-pre-sleep.service"
+    post = "inference-post-resume.service"
+    target = "suspend-then-hibernate.target"
+    units = (combined, prepare, resume, pre, post, "sleep.target", target)
+    records = unit_properties("system", "Id,LoadState,Requires,Wants,Before,After", units)
+
+    def deps(name, field):
+        return set(records.get(name, {}).get(field, "").split())
+
+    flags = {
+        "loaded": all(records.get(name, {}).get("LoadState") == "loaded" for name in units),
+        "hook": os.access("/etc/systemd/system-sleep/nvidia", os.X_OK),
+        "prepare": prepare in deps(combined, "Requires") & deps(combined, "After"),
+        "resume": resume in deps(combined, "Requires") & deps(combined, "Before") & deps(target, "After"),
+        "inference": (pre in deps("sleep.target", "Wants") & deps(prepare, "After")
+                      and post in deps(target, "Wants") & deps(target, "Before")),
+    }
+    return verdict(all(flags.values()), **flags)
 
 
 def other_origin(rec, field):
@@ -272,6 +316,14 @@ def matches(scope, patterns, *filters):
     return counts
 
 
+WIFI_EVENTS = {
+    "scan_failed": r"CTRL-EVENT-SCAN-FAILED|bgscan simple: Failed",
+    "auth_failed": r"CTRL-EVENT-(AUTH-REJECT|ASSOC-REJECT|SSID-TEMP-DISABLED)|4-Way Handshake failed",
+    "disconnected": r"CTRL-EVENT-DISCONNECTED",
+    "connected": r"CTRL-EVENT-CONNECTED",
+}
+
+
 def journal_hints(scope, other_sources):
     patterns = {
         "bluetooth": r"bluetooth|bluez|blueman|btusb|btmtk|hci[0-9]",
@@ -299,9 +351,9 @@ def journal_hints(scope, other_sources):
         }, "-p", "err", field + "=dbus-broker.service"))
     if scope == "system" and "wpa_supplicant.service" in other_sources:
         counts.update(matches(scope, {
-            "wifi_scan": r"CTRL-EVENT-SCAN-FAILED|bgscan simple: Failed",
-            "wifi_auth": r"CTRL-EVENT-(AUTH-REJECT|ASSOC-REJECT|SSID-TEMP-DISABLED)|4-Way Handshake failed",
-            "wifi_disconnect": r"CTRL-EVENT-DISCONNECTED",
+            "wifi_scan": WIFI_EVENTS["scan_failed"],
+            "wifi_auth": WIFI_EVENTS["auth_failed"],
+            "wifi_disconnect": WIFI_EVENTS["disconnected"],
             "wifi_driver": r"nl80211:|kernel reports:",
             "wifi_roaming": r"\b(RRM|WNM):",
         }, "-p", "err", "_SYSTEMD_UNIT=wpa_supplicant.service"))
@@ -561,11 +613,16 @@ def audio():
 
 
 def routes():
-    rules = run("ip", "-4", "rule", "show")
+    rules = run("ip", "-4", "rule", "show").splitlines()
     table = run("ip", "-4", "route", "show", "table", "7777")
+
+    def unique(priority, pattern):
+        rows = [line.split(":", 1)[1].strip() for line in rules if line.startswith(f"{priority}:")]
+        return len(rows) == 1 and re.fullmatch(pattern, " ".join(rows[0].split())) is not None
+
     flags = {
-        "main": bool(re.search(r"^32000:\s+.*lookup main suppress_prefixlength 0\b", rules, re.M)),
-        "tunnel": bool(re.search(r"^32001:\s+.*not .*fwmark .*lookup 7777\b", rules, re.M)),
+        "main": unique(32000, r"from all lookup main suppress_prefixlength 0"),
+        "tunnel": unique(32001, r"not from all fwmark (?:0x0*ff|255)(?:/0xffffffff)? lookup 7777"),
         "default": bool(re.search(r"^default dev tunnel0\b", table, re.M)),
         "fallback_blocked": bool(re.search(r"^unreachable default\b", table, re.M)),
     }
@@ -573,22 +630,51 @@ def routes():
 
 
 def dns():
-    global_dns = [s for s in run("resolvectl", "dns").splitlines() if s.startswith("Global:")]
-    if not global_dns:
+    lines = run("resolvectl", "dns").splitlines()
+    global_dns = [s.split()[1:] for s in lines if s.startswith("Global:")]
+    if len(global_dns) != 1:
         raise Unavailable
-    return verdict(global_dns[0].split()[1:] == ["198.18.0.2"])
+    scoped = False
+    for line in lines:
+        if not line.strip() or line.startswith("Global:"):
+            continue
+        link = re.fullmatch(r"Link \d+ \(([^)]+)\):\s*(.*)", line)
+        if not link:
+            raise Unavailable
+        if link[2]:
+            if link[1] != "tun0" or scoped:
+                return verdict(False, reason="unexpected-link-dns")
+            scoped = True
+    if scoped:
+        # Корпоративный резолвер не должен обслуживать глобальные запросы.
+        default = run("resolvectl", "default-route", "tun0").split(":", 1)[-1].strip()
+        domains = run("resolvectl", "domain", "tun0").split(":", 1)[-1].split()
+        if default != "no" or not domains or any(not d.startswith("~") or d == "~." for d in domains):
+            return verdict(False, reason="unscoped-link-dns")
+    return verdict(global_dns[0] == ["198.18.0.2"], scoped=scoped)
 
 
 def killswitch():
+    # VPN-KS-5. Проверяется форма правила из modules/network/killswitch.nix.
+    # Совпадения по номеру порта недостаточно: возможен запрет только для TCP.
+    block = re.compile(r"meta l4proto \{ (?:tcp, udp|udp, tcp|6, 17|17, 6) \} "
+                       r"th dport \{ (?:53, 853|853, 53) \} reject(?: with icmpx (?:type )?(?:3|admin-prohibited))?")
     for chain in ("output", "forward"):
-        rules = run("nft", "-n", "list", "chain", "inet", "killswitch", chain)
-        if "192.168.0.0/16" not in rules:
+        rules = run("nft", "-nn", "list", "chain", "inet", "killswitch", chain)
+        if not rules.strip():
             raise Unavailable
-        before_lan = rules.split("192.168.0.0/16", 1)[0].splitlines()
-        for port in (53, 853):
-            if not any("reject" in line and "dport" in line and
-                       re.search(rf"\b{port}\b", line.split("dport", 1)[1]) for line in before_lan):
-                return verdict(False, chain=chain, port=port)
+        blocked = False
+        seen = set()
+        for line in rules.splitlines():
+            rule = " ".join(line.split())
+            if block.fullmatch(rule):
+                blocked = True
+            if rule.endswith(" accept") and rule.startswith(("ip daddr ", "ip6 daddr ")):
+                if not blocked:
+                    return verdict(False, chain=chain, reason="lan-before-dns")
+                seen.update(prefix for prefix in ("192.168.0.0/16", "fc00::/7") if prefix in rule)
+        if not blocked or len(seen) != 2:
+            return verdict(False, chain=chain, reason="incomplete-rules")
     return verdict(True)
 
 
@@ -638,12 +724,18 @@ def collect(terminal_pids=None):
     oom_details(report["memory"])
     probe(report, "pressure", pressure)
     probe(report, "consumers", consumers, terminal_pids)
+    probe(report, "sleep/setup", sleep_setup)
     user = pwd.getpwuid(os.getuid()).pw_name
     for scope in ("system", "user"):
         names = {label.format(user=user): label.replace("{user}", "user") for label in units(scope == "user")}
         probe(report, scope + "/failed", systemd, report, scope, names)
         probe(report, scope + "/journal", journal, scope, names)
         entry = report[scope + "/journal"]
+        if scope == "system" and "errors" in entry:
+            try:
+                entry["wifi_events"] = matches(scope, WIFI_EVENTS, "_SYSTEMD_UNIT=wpa_supplicant.service")
+            except (OSError, Unavailable, subprocess.TimeoutExpired):
+                entry["wifi_events_unavailable"] = True
         if entry.get("errors"):
             try:
                 entry["matches"] = journal_hints(scope, entry["other_sources"])
@@ -795,6 +887,40 @@ def self_test():
     assert unit_result({**state, "Result": "exit-code"}, "demo.service")[0] == "FAIL"
     assert unit_result({**state, "ActiveState": "inactive"}, "fstrim.service")[0] == "SKIP"
     ended = {**state, "ActiveState": "inactive", "ExecMainExitTimestampMonotonic": 10, "ExecMainStatus": 0}
+    for timer in TIMERS:
+        assert unit_result(state, timer + ".timer")[0] == "PASS"
+        status, details = unit_result({**state, "ExecMainExitTimestampMonotonic": 0}, timer + ".service")
+        assert status == "WARN" and details["reason"] == "in-progress"
+        assert unit_result(ended, timer + ".service")[0] == "PASS"
+    tunnel = {**state, "DynamicUser": "yes", "NoNewPrivileges": "yes",
+              "AmbientCapabilities": "cap_net_admin", "CapabilityBoundingSet": "cap_net_admin"}
+    assert unit_result(tunnel, "tunnel-xray.service")[0] == "PASS"
+    assert unit_result(state, "tunnel-xray.service")[0] == "WARN"
+    for prop in ("DynamicUser", "NoNewPrivileges", "AmbientCapabilities", "CapabilityBoundingSet"):
+        assert unit_result({**tunnel, prop: "no"}, "tunnel-xray.service")[0] == "FAIL"
+    sleep_units = {
+        "systemd-suspend-then-hibernate.service": {
+            "Requires": "nvidia-suspend-then-hibernate.service nvidia-resume.service sleep.target",
+            "After": "nvidia-suspend-then-hibernate.service", "Before": "nvidia-resume.service"},
+        "nvidia-suspend-then-hibernate.service": {"After": "inference-pre-sleep.service"},
+        "nvidia-resume.service": {}, "inference-pre-sleep.service": {}, "inference-post-resume.service": {},
+        "sleep.target": {"Wants": "inference-pre-sleep.service"},
+        "suspend-then-hibernate.target": {"Wants": "inference-post-resume.service",
+                                         "Before": "inference-post-resume.service", "After": "nvidia-resume.service"},
+    }
+    for fields in sleep_units.values():
+        fields["LoadState"] = "loaded"
+    with patch(__name__ + ".unit_properties", return_value=sleep_units), patch.object(os, "access") as executable:
+        executable.return_value = True
+        assert sleep_setup()[0] == "PASS"
+        executable.return_value = False
+        assert sleep_setup()[0] == "FAIL"
+        executable.return_value = True
+        for unit, key in (("systemd-suspend-then-hibernate.service", "Requires"),
+                          ("nvidia-suspend-then-hibernate.service", "After"),
+                          ("suspend-then-hibernate.target", "After"), ("nvidia-resume.service", "LoadState")):
+            with patch.dict(sleep_units[unit], {key: ""}):
+                assert sleep_setup()[0] == "FAIL"
     loader = "ollama-model-loader.service"
     status, metrics = unit_result({**ended, "NRestarts": 1}, loader)
     assert status == "WARN" and metrics["recovered"] and metrics["exit"] == 0
@@ -848,6 +974,8 @@ def self_test():
         assert blueman(ended, {})[0] == "FAIL"
     with patch(__name__ + ".bus_call", side_effect=[True, 42, []]):
         assert blueman(active, {})[0] == "FAIL"
+    with patch(__name__ + ".bus_call", side_effect=[True, 42, ["AuthAgent", "AutoConnect"]]):
+        assert blueman(active, {})[0] == "WARN"
     with patch.object(Path, "glob", return_value=[]), patch.object(Path, "iterdir") as devices:
         devices.return_value = []
         assert adapters()[0] == "FAIL"
@@ -917,6 +1045,7 @@ def self_test():
         return "{}\n{}\n" if any(s.startswith("--grep=bluetooth") for s in args) else ""
 
     with patch(__name__ + ".run", side_effect=filtered):
+        assert matches("system", WIFI_EVENTS, "_SYSTEMD_UNIT=wpa_supplicant.service") == {"disconnected": 1}
         assert journal_hints("user", {}) == {"bluetooth": 2}
         services = {"dbus-broker.service", "wpa_supplicant.service"}
         assert journal_hints("user", services) == {"bluetooth": 2, "dbus_duplicate": 1}
@@ -925,9 +1054,39 @@ def self_test():
         }
     with patch(__name__ + ".run", return_value="LISTEN 0 128 0.0.0.0:8888 *:*"):
         assert listeners()[0] == "FAIL"
-    both = "th dport { 53, 853 } reject\nip daddr { 192.168.0.0/16 } accept"
-    with patch(__name__ + ".run", side_effect=[both, both.replace(", 853", "")]):
-        assert killswitch()[0] == "FAIL"
+    policy = "32000: from all lookup main suppress_prefixlength 0\n32001: not from all fwmark 0xff lookup 7777\n"
+    table = "default dev tunnel0 metric 1\nunreachable default metric 4294967295"
+    for mark, expected in (("0xff", "PASS"), ("255", "PASS"), ("0xff/0xff", "FAIL"), ("0x7b", "FAIL")):
+        with patch(__name__ + ".run", side_effect=[policy.replace("0xff", mark), table]):
+            assert routes()[0] == expected
+    with patch(__name__ + ".run", side_effect=[policy * 2, table]):
+        assert routes()[0] == "FAIL"
+    global_only = "Global: 198.18.0.2\nLink 2 (demo0):\n"
+    scoped = global_only + "Link 3 (tun0): 192.0.2.1"
+    for values, expected in (
+        ([global_only], "PASS"), ([global_only.rstrip() + " 192.0.2.1"], "FAIL"),
+        ([scoped, "Link 3 (tun0): no", "Link 3 (tun0): ~corp.test"], "PASS"),
+        ([scoped, "yes", "~corp.test"], "FAIL"), ([scoped, "no", "~."], "FAIL"),
+    ):
+        with patch(__name__ + ".run", side_effect=values):
+            status, details = dns()
+            assert status == expected and "192.0.2.1" not in json.dumps(details)
+    block = "meta l4proto { tcp, udp } th dport { 53, 853 } reject with icmpx type admin-prohibited\n"
+    v4 = "ip daddr { 192.168.0.0/16 } accept\n"
+    v6 = "ip6 daddr { fc00::/7 } accept\n"
+    both = block + v4 + v6
+    numeric = both.replace("tcp, udp", "6, 17").replace("type admin-prohibited", "3")
+    with patch(__name__ + ".run", side_effect=[both, numeric]):
+        assert killswitch()[0] == "PASS"
+    for wrong in (v6 + block + v4, v4 + block + v6, block + v4, block + v6,
+                  both.replace(", 853", ""), both.replace("meta l4proto { tcp, udp } th", "tcp"),
+                  both.replace("meta l4proto { tcp, udp } th", "udp")):
+        with patch(__name__ + ".run", side_effect=[both, wrong]):
+            assert killswitch()[0] == "FAIL"
+    with patch(__name__ + ".run", side_effect=Unavailable):
+        result = {}
+        probe(result, "killswitch", killswitch)
+        assert result["killswitch"]["status"] == "SKIP"
     print("check-host self-test OK")
 
 
