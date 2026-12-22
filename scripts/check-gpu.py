@@ -6,14 +6,13 @@ import http.client
 import json
 import math
 import os
-from pathlib import Path
 import re
 import stat
 import statistics
 import subprocess
 import tempfile
 import time
-
+from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 POWER = Path("/sys/bus/pci/devices/0000:01:00.0/power")
@@ -79,7 +78,7 @@ def check_cuda_result(result):
 
 def cuda():
     # Не сохраняем вывод -L с UUID. Реальную работу проверяет вычисление на GPU.
-    driver = subprocess.run(["nvidia-smi", "-L"], capture_output=True, timeout=15)
+    driver = subprocess.run(["nvidia-smi", "-L"], capture_output=True, timeout=15, check=False)
     if driver.returncode or b"GPU 0:" not in driver.stdout:
         raise ProbeError("driver")
     with tempfile.TemporaryDirectory(prefix="check-gpu-") as work:
@@ -88,7 +87,7 @@ def cuda():
              "./templates/ml-cuda", "--command", "bash", "-c",
              'nvcc -arch=sm_75 "$1" -o "$2" >&2 || exit 100\nexec "$2"',
              "check-gpu", "templates/ml-cuda/check.cu", str(Path(work) / "check")],
-            cwd=ROOT, timeout=180, capture_output=True,
+            cwd=ROOT, timeout=180, capture_output=True, check=False,
         )
     check_cuda_result(result)
 
@@ -108,7 +107,9 @@ def read_stream(response, started):
             tokens, duration = item.get("eval_count"), item.get("eval_duration")
             if item.get("done_reason") not in ("stop", "length"):
                 raise ProbeError("unexpected-stop")
-            if first is None or any(type(n) is not int or n <= 0 for n in (tokens, duration)):
+            if first is None or type(tokens) is not int or type(duration) is not int:
+                raise ProbeError("invalid-generation")
+            if tokens <= 0 or duration <= 0:
                 raise ProbeError("invalid-generation")
             return first, tokens * 1e9 / duration
     raise ProbeError("incomplete-stream")
@@ -265,6 +266,9 @@ def self_test():
     cancelled = chunk("", done=True, done_reason="cancelled", eval_count=1, eval_duration=100)
     rejected("incomplete-stream", read_stream, io.BytesIO(text), 0)
     rejected("invalid-generation", read_stream, io.BytesIO(end), 0)
+    for count, duration in ((None, 1), (True, 1), (1, None), (1, 0), (-1, 1)):
+        invalid = chunk("", done=True, done_reason="stop", eval_count=count, eval_duration=duration)
+        rejected("invalid-generation", read_stream, io.BytesIO(text + invalid), 0)
     rejected("unexpected-stop", read_stream, io.BytesIO(text + cancelled), 0)
     rejected("api-error", read_stream, io.BytesIO(b'{"error":"private"}\n'), 0)
     with patch.object(http.client, "HTTPConnection") as connection, \
