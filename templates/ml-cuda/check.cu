@@ -5,23 +5,33 @@ __global__ void multiply(int *result, int a, int b) {
     *result = a * b;
 }
 
+static int failure(int stage, cudaError_t error) {
+    std::fprintf(stderr, "check.cu: %d %d (%s)\n", stage, static_cast<int>(error),
+                 cudaGetErrorName(error));
+    return stage;
+}
+
 int main() {
     int count = 0;
-    if (cudaGetDeviceCount(&count) != cudaSuccess || count < 1) return 1;
+    cudaError_t error = cudaGetDeviceCount(&count);
+    if (error != cudaSuccess) return failure(1, error);
+    if (count < 1) return failure(1, cudaErrorNoDevice);
 
     int value = 0;
     int *device = nullptr;
-    if (cudaMalloc(&device, sizeof(value)) != cudaSuccess) return 2;
+    error = cudaMalloc(&device, sizeof(value));
+    if (error != cudaSuccess) return failure(2, error);
 
     multiply<<<1, 1>>>(device, 6, 7);
-    int status = 0;
-    if (cudaGetLastError() != cudaSuccess) {
-        status = 3;
-    } else if (cudaMemcpy(&value, device, sizeof(value), cudaMemcpyDeviceToHost) != cudaSuccess) {
-        status = 4;
+    error = cudaGetLastError();
+    int stage = 3;
+    if (error == cudaSuccess) {
+        stage = 4;
+        error = cudaMemcpy(&value, device, sizeof(value), cudaMemcpyDeviceToHost);
     }
-    if (cudaFree(device) != cudaSuccess && status == 0) return 5;
-    if (status != 0) return status;
+    cudaError_t cleanup = cudaFree(device);
+    if (error != cudaSuccess) return failure(stage, error);
+    if (cleanup != cudaSuccess) return failure(5, cleanup);
     if (value != 42) return 6;
 
     std::puts("ok");

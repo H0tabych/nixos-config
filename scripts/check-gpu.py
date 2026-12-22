@@ -7,6 +7,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import stat
 import statistics
 import subprocess
@@ -61,6 +62,21 @@ def preflight():
         raise Busy("model-already-loaded")
 
 
+def check_cuda_result(result):
+    if result.returncode == 100:  # Обёртка nvcc. Сам пример возвращает коды 0…6.
+        raise ProbeError("cuda-build")
+    if result.returncode == 6 or (result.returncode == 0 and result.stdout.strip() != b"ok"):
+        raise ProbeError("cuda-result")
+    if result.returncode:
+        # У nix develop и check.cu могут совпасть коды выхода. Берём только
+        # числовые поля метки примера, сверяем этап с кодом выхода.
+        stages = {1: "device", 2: "alloc", 3: "launch", 4: "copy", 5: "free"}
+        marker = re.search(rb"^check\.cu: ([1-5]) ([0-9]{1,5}) ", result.stderr, re.MULTILINE)
+        if marker and int(marker[1]) == result.returncode:
+            raise ProbeError(f"cuda-{stages[result.returncode]}-{int(marker[2])}")
+        raise ProbeError("cuda-exec")
+
+
 def cuda():
     # Не сохраняем вывод -L с UUID. Реальную работу проверяет вычисление на GPU.
     driver = subprocess.run(["nvidia-smi", "-L"], capture_output=True, timeout=15)
@@ -70,14 +86,11 @@ def cuda():
         result = subprocess.run(
             ["nix", "develop", "--offline", "--no-update-lock-file", "--no-write-lock-file",
              "./templates/ml-cuda", "--command", "bash", "-c",
-             'nvcc -arch=sm_75 "$1" -o "$2" || exit 100\nexec "$2"',
+             'nvcc -arch=sm_75 "$1" -o "$2" >&2 || exit 100\nexec "$2"',
              "check-gpu", "templates/ml-cuda/check.cu", str(Path(work) / "check")],
             cwd=ROOT, timeout=180, capture_output=True,
         )
-    if result.returncode == 100:
-        raise ProbeError("cuda-build")
-    if result.returncode or result.stdout.strip() != b"ok":
-        raise ProbeError("cuda-run")
+    check_cuda_result(result)
 
 
 def read_stream(response, started):
@@ -222,6 +235,19 @@ def self_test():
             assert str(error) == expected
         else:
             raise AssertionError(expected)
+
+    check_cuda_result(subprocess.CompletedProcess([], 0, b"ok\n", b""))
+    for code, stderr, reason in (
+        (100, b"private", "cuda-build"),
+        (1, b"private\ncheck.cu: 1 35 (cudaErrorInsufficientDriver)\n", "cuda-device-35"),
+        (1, b"check.cu: 1 100 (cudaErrorNoDevice)\n", "cuda-device-100"),
+        (2, b"check.cu: 2 2 (private)\n", "cuda-alloc-2"),
+        (1, b"check.cu: 2 2 (private)\n", "cuda-exec"),
+        (1, b"private", "cuda-exec"),
+        (6, b"", "cuda-result"),
+        (0, b"", "cuda-result"),
+    ):
+        rejected(reason, check_cuda_result, subprocess.CompletedProcess([], code, b"", stderr))
 
     target = {"name": MODEL, "size": 42, "size_vram": 42}
     for rows, reason in (([], "model-not-resident"), ([{"name": "private"}], "model-changed"),
