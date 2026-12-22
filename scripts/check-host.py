@@ -34,6 +34,11 @@ PROCESSES = {
     "codex", "claude", "dsh", "nix", "nix-daemon", "rust-analyzer", "qemu-system-x86",
     "node", "python3", "gopls", "clangd", "Docker", "dockerd", "containerd",
 }
+# Имена из /proc/PID/status. MainThread — общее имя, не идентификатор приложения.
+MEMORY_PROCESSES = PROCESSES | {
+    "MainThread", "clangd.main", "mcp-language-se", "nixd", "nil", "nvim", "emacs", "electron",
+    "WebExtensions", "Privileged Cont", "Isolated Servic", "QtWebEngineProc", "hyprpaper", "eww",
+}
 JOURNAL_PROCESSES = PROCESSES | {
     "blueman-applet", "bluetoothd", "systemd", "dbus-broker", "dbus-daemon", "wireplumber",
     "pipewire", "uwsm", "kded6", "xdg-desktop-por", "NetworkManager", "systemd-udevd",
@@ -85,12 +90,12 @@ def units(user_session):
             + [name + suffix for name in TIMERS for suffix in (".timer", ".service")])
 
 
-def unit_result(props, label):
+def unit_result(props, label) -> tuple[str, dict[str, bool | int | str]]:
     if props.get("LoadState") != "loaded":
         return "SKIP", {"reason": "unit-not-loaded"}
     active = props.get("ActiveState")
     restarts = int(props.get("NRestarts", 0))
-    metrics = {"active": active == "active", "restarts": restarts}
+    metrics: dict[str, bool | int | str] = {"active": active == "active", "restarts": restarts}
     if active == "failed" or props.get("Result", "success") not in ("", "success"):
         if props.get("ExecMainStatus"):
             metrics["exit"] = int(props["ExecMainStatus"])
@@ -394,16 +399,24 @@ def storage(mount):
 
 
 def memory():
-    values = {}
+    kib = {}
     for line in Path("/proc/meminfo").read_text().splitlines():
         key, value = line.split(":", 1)
-        if key in ("MemTotal", "MemAvailable", "SwapTotal", "SwapFree"):
-            values[key] = int(value.split()[0]) // 1024
+        if key in ("MemTotal", "MemAvailable", "SwapTotal", "SwapFree", "AnonPages", "Shmem"):
+            kib[key] = int(value.split()[0])
     vm = dict(line.split() for line in Path("/proc/vmstat").read_text().splitlines())
     oom = int(vm["oom_kill"])
-    used = values["SwapTotal"] - values.pop("SwapFree")
-    status = "FAIL" if oom or not values["SwapTotal"] else "PASS"
-    return status, {"mib": {**values, "SwapUsed": used}, "oom_kills": oom}
+    total, free = kib["SwapTotal"], kib["SwapFree"]
+    if not 0 <= free <= total:
+        raise ValueError
+    kib["SwapUsed"] = total - free
+    metrics = {"mib": {k: v // 1024 for k, v in kib.items()}, "swap_free_kib": free, "oom_kills": oom}
+    if oom or not total:
+        return "FAIL", {**metrics, "reason": "oom-kill" if oom else "no-swap"}
+    # Локальный порог предупреждения. Сравниваем до округления до МиБ.
+    if free * 100 <= total * 5:
+        return "WARN", {**metrics, "reason": "low-swap"}
+    return "PASS", metrics
 
 
 def pressure():
@@ -415,24 +428,64 @@ def pressure():
     return ("WARN" if psi["full"] > 0 else "PASS"), {"stall_percent_60s": psi}
 
 
+def main_thread_parents(threads, lineage):
+    # Две ступени позволяют отличить MCP-серверы разных клиентов.
+    # PID нужны только для сопоставления записей одного обхода /proc.
+    groups = {}
+    for parent, anon, swap in threads:
+        name, ancestor = lineage.get(parent, ("unknown", None))
+        client = lineage.get(ancestor, ("unknown", None))[0]
+        group = groups.setdefault((name, client), Counter())
+        group["processes"] += 1
+        group["anon"] += anon
+        group["swap"] += swap
+        group["max_swap"] = max(group["max_swap"], swap)
+    return [{"parent": parent, "grandparent": ancestor, "processes": values["processes"],
+             "anon_mib": values["anon"] // 1024, "swap_mib": values["swap"] // 1024,
+             "max_swap_mib": values["max_swap"] // 1024}
+            for (parent, ancestor), values in sorted(groups.items())]
+
+
 def consumers():
-    # Только фиксированные имена. Не читаем cmdline, environ и файлы процессов.
-    totals = Counter()
-    largest_other = 0
+    # Только status. Не читаем аргументы, окружение и пути программ.
+    rss, anon, swap, counts = Counter(), Counter(), Counter(), Counter()
+    largest_other = largest_other_swap = 0
+    lineage, threads = {}, []
     for path in Path("/proc").glob("[0-9]*/status"):
         try:
             fields = dict(line.split(":", 1) for line in path.read_text(errors="replace").splitlines()
-                          if line.startswith(("Name:", "VmRSS:")))
-            rss = int(fields.get("VmRSS", "0").split()[0])
+                          if line.startswith(("Name:", "PPid:", "VmRSS:", "RssAnon:", "VmSwap:")))
             name = fields["Name"].strip()
+            parent = fields.get("PPid", "").strip()
+            lineage[path.parent.name] = (name if name in MEMORY_PROCESSES else "other", parent)
+            resident = int(fields["VmRSS"].split()[0])
+            anonymous = int(fields.get("RssAnon", "0").split()[0])
+            swapped = int(fields.get("VmSwap", "0").split()[0])
         except (OSError, ValueError, KeyError, IndexError):
             continue
-        if name in PROCESSES:
-            totals[name] += rss
-        else:
-            largest_other = max(largest_other, rss)
-    return "PASS", {"rss_mib": {k: v // 1024 for k, v in totals.most_common(8)},
-                    "largest_other_mib": largest_other // 1024}
+        if name == "MainThread":
+            threads.append((parent, anonymous, swapped))
+        if name not in MEMORY_PROCESSES:
+            name = "other"
+            largest_other = max(largest_other, resident)
+            largest_other_swap = max(largest_other_swap, swapped)
+        counts[name] += 1
+        rss[name] += resident
+        anon[name] += anonymous
+        swap[name] += swapped
+    if not counts:
+        raise Unavailable
+
+    def top(counter):
+        return {k: v // 1024 for k, v in counter.most_common(8) if v >= 1024}
+
+    # Процесс с большим VmSwap может почти не занимать физическую память.
+    metrics = {"rss_mib": top(rss), "anon_mib": top(anon), "swap_mib": top(swap)}
+    names = set().union(*metrics.values())
+    return "PASS", {**metrics, "processes": {k: counts[k] for k in sorted(names)},
+                    "main_thread_parents": main_thread_parents(threads, lineage),
+                    "largest_other_mib": largest_other // 1024,
+                    "largest_other_swap_mib": largest_other_swap // 1024}
 
 
 def graphics():
@@ -574,6 +627,57 @@ def save(report):
 
 def self_test():
     from unittest.mock import MagicMock, patch
+
+    for total, free, oom, status, reason in (
+        (20480, 1025, 0, "PASS", None),
+        (20480, 1024, 0, "WARN", "low-swap"),
+        (20480, 1, 0, "WARN", "low-swap"),
+        (20480, 0, 0, "WARN", "low-swap"),
+        (20480, 0, 1, "FAIL", "oom-kill"),
+        (0, 0, 0, "FAIL", "no-swap"),
+    ):
+        meminfo = f"SwapTotal: {total} kB\nSwapFree: {free} kB\n"
+        with patch.object(Path, "read_text", side_effect=[meminfo, f"oom_kill {oom}\n"]):
+            actual, details = memory()
+            assert (actual, details.get("reason")) == (status, reason)
+            assert details["swap_free_kib"] == free
+            assert details["mib"]["SwapUsed"] == (total - free) // 1024
+
+    def process(name, rss, anon, swap, pid="1", parent="0"):
+        path = MagicMock()
+        path.parent.name = pid
+        path.read_text.return_value = (f"Name: {name}\nPPid: {parent}\nVmRSS: {rss} kB\nRssAnon: {anon} kB\n"
+                                       f"VmSwap: {swap} kB\n")
+        return path
+
+    gone = MagicMock()
+    gone.read_text.side_effect = FileNotFoundError
+    paths = [gone, process("private", 3072, 1024, 4096), process("hidden", 2048, 1024, 1024),
+             process("nix", 512, 512, 8192), process("nix", 512, 512, 1024)]
+    with patch.object(Path, "glob", return_value=paths):
+        status, details = consumers()
+        assert status == "PASS" and details["processes"] == {"nix": 2, "other": 2}
+        assert details["rss_mib"] == {"other": 5, "nix": 1}
+        assert details["anon_mib"] == {"other": 2, "nix": 1}
+        assert details["swap_mib"] == {"nix": 9, "other": 5}
+        assert details["largest_other_mib"] == 3 and details["largest_other_swap_mib"] == 4
+        assert "private" not in json.dumps(details) and "hidden" not in json.dumps(details)
+    paths = [process("MainThread", 0, 0, 4096, "10005", "10002"),
+             process("MainThread", 1024, 1024, 2048, "10004", "10002"),
+             process("MainThread", 0, 0, 1024, "10003", "10006"),
+             process("mcp-language-se", 0, 0, 0, "10002", "10001"),
+             process("codex", 0, 0, 0, "10001"), process("private", 0, 0, 0, "10006")]
+    with patch.object(Path, "glob", return_value=paths):
+        _, details = consumers()
+        group, unknown = details["main_thread_parents"]
+        assert group == {"parent": "mcp-language-se", "grandparent": "codex", "processes": 2,
+                         "anon_mib": 1, "swap_mib": 6, "max_swap_mib": 4}
+        assert unknown["parent"] == "other" and unknown["grandparent"] == "unknown"
+        assert "private" not in json.dumps(details) and "1000" not in json.dumps(details)
+    with patch.object(Path, "glob", return_value=[gone]):
+        result = {}
+        probe(result, "consumers", consumers)
+        assert result["consumers"]["status"] == "SKIP"
 
     state = {"LoadState": "loaded", "ActiveState": "active"}
     assert unit_result(state, "demo.service")[0] == "PASS"
@@ -737,6 +841,8 @@ def main():
     for status in ("FAIL", "WARN", "SKIP"):
         if counts[status]:
             print(status, *sorted(name for name, item in report.items() if item["status"] == status))
+    if report["memory"].get("reason") == "low-swap":
+        print(f"low-swap — свободно {report['memory']['swap_free_kib']} КиБ swap")
     print(path)
     return int(bool(counts["FAIL"]))
 
