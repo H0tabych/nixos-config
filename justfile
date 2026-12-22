@@ -19,6 +19,10 @@ check:
 check-host mode="live":
     nix shell --no-write-lock-file --inputs-from . nixpkgs#python3 --command python3 -I scripts/check-host.py {{quote(mode)}}
 
+# R9.12, A7. Отдельная нагрузочная проба. Обычный check-host не будит видеокарту.
+check-gpu mode="live":
+    nix shell --offline --no-write-lock-file --inputs-from . nixpkgs#python3 --command python3 -I scripts/check-gpu.py {{quote(mode)}}
+
 # OPS-2, A2: каждый хост вычисляется до пути derivation, без сборки (тяжёлые
 # unfree-пакеты в CI не собираются). Полная сборка — только у хоста класса vm
 # (build-vm.yml); остальные хосты собираются на машине (OPS-3).
