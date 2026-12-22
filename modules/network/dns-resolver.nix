@@ -32,13 +32,8 @@ _: {
       scoped = cfg.dns.scopedZones;
       links = lib.unique (map (z: z.link) scoped);
 
-      # Имя линка в опциях systemd-resolved задаётся через per-link настройки,
-      # а применяется утилитой resolvectl: линк туннеля появляется в рантайме,
-      # поэтому декларативного networkd-файла для него нет.
-      #
-      # Все записи одного линка применяются одной командой: resolvectl dns и
-      # resolvectl domain заменяют список целиком, а не дополняют его, поэтому
-      # вызов на запись затирал бы предыдущую.
+      # Линк появляется во время работы. Передаём resolvectl сразу все его
+      # серверы и зоны, поскольку dns и domain заменяют список целиком.
       applyLink =
         link:
         let
@@ -99,8 +94,6 @@ _: {
       # Системным резолвером становимся в обоих контурах: и для scoped-зон, и
       # для строгой политики M2 — без resolved ни то, ни другое невыразимо.
       (lib.mkIf (m2 || scoped != [ ]) {
-        # API 26.05 — settings.Resolve.*; extraConfig в этом релизе удалён
-        # (mkRemovedOptionModule), поэтому только так.
         services.resolved = {
           enable = true;
 
@@ -128,10 +121,8 @@ _: {
       # Контур 2 — строгая политика upstream, только M2.
       (lib.mkIf m2 {
         services.resolved.settings.Resolve = {
-          # VPN-DNS-2: единственный upstream — точка входа DNS клиента туннеля.
-          # Запросы на этот адрес попадают в клиент через интерфейс туннеля. Пока
-          # клиента нет, они получают отказ маршрутизации — это поведение VPN-DNS-6
-          # (быстрый отказ), а не утечка к провайдеру.
+          # VPN-DNS-2/6. Все запросы вне scoped-зон направляем клиенту
+          # через туннель. Без клиента маршрутизация даёт быстрый отказ.
           DNS = [ cfg.interface.dnsAddress ];
           Domains = [ "~." ];
 
@@ -142,21 +133,17 @@ _: {
           Cache = "no";
         };
 
-        # VPN-DNS-2: DNS, выданный DHCP, игнорируется — менеджер сети его не
-        # навязывает. Владелец механизма резолвера здесь, поэтому параметр
-        # выставляется отсюда (ADR-34), а не в network-manager.
-        # networking.resolvconf.enable модуль resolved выключает сам — здесь
-        # не дублируется (ARCH-5).
-        #
-        # ARCH-13 (обоснование mkForce): модуль resolved в nixpkgs безусловно
-        # ставит networkmanager.dns = "systemd-resolved", то есть NM отдаёт
-        # резолверу адреса DNS из DHCP как per-link серверы. В M2 это ровно та
-        # утечка, которую запрещает VPN-DNS-2, поэтому значение перебивается на
-        # "none": ни один адрес из DHCP до резолвера не доходит. Глобальный
-        # upstream — точка входа клиента туннеля, scoped-зоны ставит контур 1.
-        # В M1 это значение намеренно НЕ перебивается: там адреса из DHCP и есть
-        # штатный глобальный резолвер.
-        networking.networkmanager.dns = lib.mkForce "none";
+        # VPN-DNS-2, ADR-34. В M2 адреса из DHCP не должны попадать в resolved.
+        # В M1 сохраняем штатный DNS сети. В обоих режимах scoped-зонами
+        # управляет контур 1 через resolvectl.
+        networking.networkmanager = {
+          # ARCH-13. Модуль resolved в nixpkgs задаёт "systemd-resolved"
+          # без mkDefault, поэтому отключаем основной плагин через mkForce.
+          dns = lib.mkForce "none";
+          # NetworkManager.conf(5). Даже при dns=none по умолчанию включена
+          # отдельная передача DNS каждого соединения в systemd-resolved.
+          settings.main.systemd-resolved = false;
+        };
       })
     ];
 }
