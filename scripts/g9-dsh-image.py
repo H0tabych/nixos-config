@@ -123,30 +123,36 @@ def self_test(work):
     print("AI-A17 self-test OK (локально, без обращения к DeepSeek)")
 
 
+def prepare_probe(work: Path, *, local: bool) -> str:
+    shutil.copyfile(Path(__file__).with_suffix(".mjs"), work / "probe.mjs")
+    answer = sample(work / "sample.png")
+    # У лаунчера свой tmpfs /tmp. Вне него оставляем все данные под work.
+    patch = PATCH.replace("/tmp/g9-dsh-image", "!!js process.cwd()") if local else PATCH
+    (work / "probe.yml").write_text(patch, encoding="utf-8")
+    return answer
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", choices=("live", "self-test"))
-    local = parser.parse_args().mode == "self-test"
-    report_dir = None
-    if not local:
-        # В некоторых песочницах AI_AGENT не задан, хотя /run изолирован.
-        if (os.getenv("AI_AGENT") or not Path("/run/secrets").is_dir()
-                or not shutil.which("agent-launcher")):
-            parser.error("нужен обычный терминал хоста с agent-launcher и /run/secrets")
-        parent = Path.home() / "g9-probe"
-        parent.mkdir(mode=0o700, exist_ok=True)
-        started = datetime.datetime.now().astimezone()
-        report_dir = Path(tempfile.mkdtemp(dir=parent, prefix=started.strftime("%Y%m%d-%H%M%S-image-")))
+    if parser.parse_args().mode == "self-test":
+        with tempfile.TemporaryDirectory(prefix="g9-image-") as tmp:
+            work = Path(tmp)
+            prepare_probe(work, local=True)
+            return self_test(work)
+
+    # В некоторых песочницах AI_AGENT не задан, хотя /run изолирован.
+    if (os.getenv("AI_AGENT") or not Path("/run/secrets").is_dir()
+            or not shutil.which("agent-launcher")):
+        parser.error("нужен обычный терминал хоста с agent-launcher и /run/secrets")
+    parent = Path.home() / "g9-probe"
+    parent.mkdir(mode=0o700, exist_ok=True)
+    started = datetime.datetime.now().astimezone()
+    report_dir = Path(tempfile.mkdtemp(dir=parent, prefix=started.strftime("%Y%m%d-%H%M%S-image-")))
 
     with tempfile.TemporaryDirectory(dir=report_dir, prefix="g9-image-") as tmp:
         work = Path(tmp)
-        shutil.copyfile(Path(__file__).with_suffix(".mjs"), work / "probe.mjs")
-        answer = sample(work / "sample.png")
-        # У лаунчера свой tmpfs /tmp. Вне него оставляем все данные под work.
-        patch = PATCH.replace("/tmp/g9-dsh-image", "!!js process.cwd()") if local else PATCH
-        (work / "probe.yml").write_text(patch, encoding="utf-8")
-        if local:
-            return self_test(work)
+        answer = prepare_probe(work, local=False)
         run = subprocess.run(
             ["timeout", "--kill-after=5s", "120s", "agent-launcher", "dsh", "--",
              "--profile", "headless", "--patch", "./probe.yml"],
