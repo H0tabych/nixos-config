@@ -634,24 +634,44 @@ def dns():
     global_dns = [s.split()[1:] for s in lines if s.startswith("Global:")]
     if len(global_dns) != 1:
         raise Unavailable
+    global_ok = global_dns[0] == ["198.18.0.2"]
     scoped = False
+    unparsed = False
+    unexpected = Counter()
     for line in lines:
         if not line.strip() or line.startswith("Global:"):
             continue
         link = re.fullmatch(r"Link \d+ \(([^)]+)\):\s*(.*)", line)
         if not link:
-            raise Unavailable
-        if link[2]:
-            if link[1] != "tun0" or scoped:
-                return verdict(False, reason="unexpected-link-dns")
+            unparsed = True
+            continue
+        if not link[2]:
+            continue
+        if link[1] == "tun0" and not scoped:
             scoped = True
+            continue
+        # Префикс даёт подсказку о типе линка. Имена, адреса и зоны не сохраняем.
+        if link[1].startswith("wl"):
+            unexpected["wifi"] += 1
+        elif link[1].startswith(("en", "eth")):
+            unexpected["ethernet"] += 1
+        elif link[1].startswith(("tun", "tap")):
+            unexpected["tunnel"] += 1
+        else:
+            unexpected["other"] += 1
+    if unexpected:
+        return verdict(False, reason="unexpected-link-dns", global_ok=global_ok, unexpected_links=dict(unexpected))
+    if not global_ok:
+        return verdict(False, reason="unexpected-global-dns")
+    if unparsed:
+        raise Unavailable
     if scoped:
         # Корпоративный резолвер не должен обслуживать глобальные запросы.
         default = run("resolvectl", "default-route", "tun0").split(":", 1)[-1].strip()
         domains = run("resolvectl", "domain", "tun0").split(":", 1)[-1].split()
         if default != "no" or not domains or any(not d.startswith("~") or d == "~." for d in domains):
             return verdict(False, reason="unscoped-link-dns")
-    return verdict(global_dns[0] == ["198.18.0.2"], scoped=scoped)
+    return verdict(True, scoped=scoped)
 
 
 def killswitch():
@@ -1065,12 +1085,27 @@ def self_test():
     scoped = global_only + "Link 3 (tun0): 192.0.2.1"
     for values, expected in (
         ([global_only], "PASS"), ([global_only.rstrip() + " 192.0.2.1"], "FAIL"),
+        ([global_only.replace("198.18.0.2", "192.0.2.1")], "FAIL"),
+        ([scoped + "\nLink 4 (tun0): 192.0.2.1"], "FAIL"),
         ([scoped, "Link 3 (tun0): no", "Link 3 (tun0): ~corp.test"], "PASS"),
         ([scoped, "yes", "~corp.test"], "FAIL"), ([scoped, "no", "~."], "FAIL"),
     ):
         with patch(__name__ + ".run", side_effect=values):
             status, details = dns()
             assert status == expected and "192.0.2.1" not in json.dumps(details)
+    extra_dns = (
+        "Link 4 (wlp0s1): 192.0.2.1 2001:db8::1\nLink 5 (enp2s0): 192.0.2.2\n"
+        "Link 6 (private0): 192.0.2.3\nLink 7 (tun1): 192.0.2.4\n"
+    )
+    with patch(__name__ + ".run", side_effect=[global_only + extra_dns + "unparsed"]):
+        assert dns() == ("FAIL", {
+            "reason": "unexpected-link-dns", "global_ok": True,
+            "unexpected_links": {"wifi": 1, "ethernet": 1, "other": 1, "tunnel": 1},
+        })
+    with patch(__name__ + ".run", return_value=global_only + "unparsed"):
+        dns_report = {}
+        probe(dns_report, "dns", dns)
+        assert dns_report["dns"]["status"] == "SKIP"
     block = "meta l4proto { tcp, udp } th dport { 53, 853 } reject with icmpx type admin-prohibited\n"
     v4 = "ip daddr { 192.168.0.0/16 } accept\n"
     v6 = "ip6 daddr { fc00::/7 } accept\n"
