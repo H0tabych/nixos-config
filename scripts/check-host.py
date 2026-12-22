@@ -266,7 +266,7 @@ def matches(scope, patterns, *filters):
     return counts
 
 
-def journal_hints(scope):
+def journal_hints(scope, other_sources):
     patterns = {
         "bluetooth": r"bluetooth|bluez|blueman|btusb|btmtk|hci[0-9]",
         "firmware": r"firmware|ACPI BIOS|microcode",
@@ -286,6 +286,19 @@ def journal_hints(scope):
             "acpi_fan": r"acpi-fan.*failed to restore",
         })
     counts = matches(scope, patterns, "-p", "err")
+    if "dbus-broker.service" in other_sources:
+        field = "_SYSTEMD_USER_UNIT" if scope == "user" else "_SYSTEMD_UNIT"
+        counts.update(matches(scope, {
+            "dbus_duplicate": r"Ignoring duplicate name",
+        }, "-p", "err", field + "=dbus-broker.service"))
+    if scope == "system" and "wpa_supplicant.service" in other_sources:
+        counts.update(matches(scope, {
+            "wifi_scan": r"CTRL-EVENT-SCAN-FAILED|bgscan simple: Failed",
+            "wifi_auth": r"CTRL-EVENT-(AUTH-REJECT|ASSOC-REJECT|SSID-TEMP-DISABLED)|4-Way Handshake failed",
+            "wifi_disconnect": r"CTRL-EVENT-DISCONNECTED",
+            "wifi_driver": r"nl80211:|kernel reports:",
+            "wifi_roaming": r"\b(RRM|WNM):",
+        }, "-p", "err", "_SYSTEMD_UNIT=wpa_supplicant.service"))
     if scope == "system":
         counts.update(matches(scope, {
             "kernel_acpi_bios": r"ACPI BIOS (?:Error|Warning)",
@@ -300,6 +313,8 @@ def journal_hints(scope):
         counts.update(matches(scope, {
             "bt_unreachable": r"Host is down|Host is unreachable|Unable to get .*SDP record",
             "bt_retry": r"Reconnecting services failed|Timed out waiting for reply from agent",
+            "bt_connection": patterns["connection"],
+            "bt_audio": r"avdtp|a2dp|profiles/audio/",
         }, "-p", "err", "-u", "bluetooth.service"))
     return counts
 
@@ -526,7 +541,7 @@ def collect():
         entry = report[scope + "/journal"]
         if entry.get("errors"):
             try:
-                entry["matches"] = journal_hints(scope)
+                entry["matches"] = journal_hints(scope, entry["other_sources"])
             except (OSError, Unavailable, subprocess.TimeoutExpired):
                 entry["hints_unavailable"] = True
     job_hints(report)
@@ -675,14 +690,25 @@ def self_test():
 
     def filtered(*args, **kwargs):
         assert "--output-fields=PRIORITY" in args
+        if any(s.startswith("--grep=Ignoring duplicate name") for s in args):
+            field = "_SYSTEMD_USER_UNIT" if "--user" in args else "_SYSTEMD_UNIT"
+            assert field + "=dbus-broker.service" in args
+            return "{}\n"
+        if any(s.startswith("--grep=CTRL-EVENT-DISCONNECTED") for s in args):
+            assert "--system" in args and "_SYSTEMD_UNIT=wpa_supplicant.service" in args
+            return "{}\n"
         if "-k" in args:
             assert "--system" in args and "-p" in args and "err" in args
             return "{}\n" if any(s.startswith("--grep=ACPI BIOS") for s in args) else ""
         return "{}\n{}\n" if any(s.startswith("--grep=bluetooth") for s in args) else ""
 
     with patch(__name__ + ".run", side_effect=filtered):
-        assert journal_hints("user") == {"bluetooth": 2}
-        assert journal_hints("system") == {"bluetooth": 2, "kernel_acpi_bios": 1}
+        assert journal_hints("user", {}) == {"bluetooth": 2}
+        services = {"dbus-broker.service", "wpa_supplicant.service"}
+        assert journal_hints("user", services) == {"bluetooth": 2, "dbus_duplicate": 1}
+        assert journal_hints("system", services) == {
+            "bluetooth": 2, "kernel_acpi_bios": 1, "dbus_duplicate": 1, "wifi_disconnect": 1,
+        }
     with patch(__name__ + ".run", return_value="LISTEN 0 128 0.0.0.0:8888 *:*"):
         assert listeners()[0] == "FAIL"
     both = "th dport { 53, 853 } reject\nip daddr { 192.168.0.0/16 } accept"
