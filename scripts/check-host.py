@@ -34,6 +34,16 @@ PROCESSES = {
     "codex", "claude", "dsh", "nix", "nix-daemon", "rust-analyzer", "qemu-system-x86",
     "node", "python3", "gopls", "clangd", "Docker", "dockerd", "containerd",
 }
+JOURNAL_PROCESSES = PROCESSES | {
+    "blueman-applet", "bluetoothd", "systemd", "dbus-broker", "dbus-daemon", "wireplumber",
+    "pipewire", "uwsm", "kded6", "xdg-desktop-por", "NetworkManager", "systemd-udevd",
+    "systemd-logind", "polkitd", "sddm", "sddm-helper", "wpa_supplicant", "obexd",
+}
+JOURNAL_UNITS = {
+    "dbus.service", "dbus-broker.service", "systemd-udevd.service", "systemd-logind.service",
+    "polkit.service", "rtkit-daemon.service", "wpa_supplicant.service", "obex.service",
+    "xdg-desktop-portal-gtk.service", "xdg-document-portal.service", XDG_APPLET,
+}
 
 
 class Unavailable(Exception):
@@ -178,36 +188,66 @@ def systemd(report, scope, names):
     return verdict(not failed, failed_count=len(failed))
 
 
+def other_origin(rec, field):
+    # Не сохраняем произвольные имена приложений, экземпляров юнитов и идентификаторы сеансов.
+    unit = rec.get(field)
+    if isinstance(unit, str) and unit in JOURNAL_UNITS:
+        return unit
+    for key in ("_COMM", "SYSLOG_IDENTIFIER"):
+        value = rec.get(key)
+        if isinstance(value, str) and value in JOURNAL_PROCESSES:
+            return value
+    if isinstance(unit, str):
+        if unit.startswith(("user@", "session-", "wayland-session")):
+            return "session"
+        if unit.startswith("app-"):
+            return "application"
+        return "other-unit"
+    transport = rec.get("_TRANSPORT")
+    return transport if transport in ("audit", "driver", "journal", "stdout", "syslog") else "unknown"
+
+
 def journal(scope, names):
     # Проверяем видимость журнала до фильтрации. Пустая выборка при отсутствии доступа обманчива.
     command = ["journalctl", "--" + scope, "-b", "--no-pager", "-o", "json",
-               "--output-fields=PRIORITY,_TRANSPORT,_SYSTEMD_UNIT,_SYSTEMD_USER_UNIT,_COMM"]
+               "--output-fields=PRIORITY,_TRANSPORT,_SYSTEMD_UNIT,_SYSTEMD_USER_UNIT,_COMM,SYSLOG_IDENTIFIER"]
     if not run(*command, "-n", "1").strip():
         raise Unavailable
     rows = run(*command, "-p", "err", "-n", "500").splitlines()
     counts, processes = Counter(), Counter()
-    recent = Counter()
+    recent, first = Counter(), Counter()
+    other = {}
     bluetooth_times = []
     cutoff = (time.monotonic() - 300) * 1_000_000
-    known = PROCESSES | {"blueman-applet", "bluetoothd", "systemd", "dbus-broker", "dbus-daemon",
-                         "wireplumber", "pipewire", "uwsm", "kded6", "xdg-desktop-por", "NetworkManager"}
     field = "_SYSTEMD_USER_UNIT" if scope == "user" else "_SYSTEMD_UNIT"
     for row in rows:
         rec = json.loads(row)
-        source = "kernel" if rec.get("_TRANSPORT") == "kernel" else names.get(rec.get(field), "other")
+        unit = rec.get(field)
+        source = names.get(unit, "other") if isinstance(unit, str) else "other"
+        if rec.get("_TRANSPORT") == "kernel":
+            source = "kernel"
         counts[source] += 1
         comm = rec.get("_COMM")
-        if isinstance(comm, str) and comm in known:
+        if isinstance(comm, str) and comm in JOURNAL_PROCESSES:
             processes[comm] += 1
-        if "__MONOTONIC_TIMESTAMP" in rec:
-            timestamp = int(rec["__MONOTONIC_TIMESTAMP"])
-            if timestamp >= cutoff:
-                recent[source] += 1
-            if source == "bluetooth.service":
-                bluetooth_times.append(timestamp)
+        timestamp = int(rec.get("__MONOTONIC_TIMESTAMP", -1))
+        early = 0 <= timestamp < 60_000_000
+        fresh = timestamp >= 0 and timestamp >= cutoff
+        if early:
+            first[source] += 1
+        if fresh:
+            recent[source] += 1
+        if source == "bluetooth.service" and timestamp >= 0:
+            bluetooth_times.append(timestamp)
+        if source == "other":
+            bucket = other.setdefault(other_origin(rec, field), {"total": 0, "first_minute": 0, "last_5min": 0})
+            bucket["total"] += 1
+            bucket["first_minute"] += early
+            bucket["last_5min"] += fresh
     bluetooth_times.sort()
     intervals = [b - a for a, b in zip(bluetooth_times, bluetooth_times[1:])]
     return ("WARN" if rows else "PASS"), {"errors": dict(counts), "limit_reached": len(rows) == 500,
+                                         "first_minute_by_source": dict(first), "other_sources": other,
                                          "last_5min": recent.total(), "recent_by_source": dict(recent),
                                          "processes": dict(processes), "bluetooth_gaps": len(intervals),
                                          "bluetooth_1min": sum(58e6 <= d <= 62e6 for d in intervals)}
@@ -247,6 +287,16 @@ def journal_hints(scope):
         })
     counts = matches(scope, patterns, "-p", "err")
     if scope == "system":
+        counts.update(matches(scope, {
+            "kernel_acpi_bios": r"ACPI BIOS (?:Error|Warning)",
+            "kernel_acpi_error": r"ACPI Error",
+            "kernel_acpi_duplicate": r"\bAE_ALREADY_EXISTS\b",
+            "kernel_acpi_missing": r"\bAE_NOT_FOUND\b",
+            "kernel_firmware_load": r"failed to (?:load|request) .*firmware|firmware.*(?:failed|not found)",
+            "kernel_microcode": r"microcode",
+            "kernel_graphics": r"nvidia|NVRM|i915|\bdrm\b",
+            "kernel_bluetooth": r"bluetooth|btusb|btmtk|hci[0-9]",
+        }, "-k", "-p", "err"))
         counts.update(matches(scope, {
             "bt_unreachable": r"Host is down|Host is unreachable|Unable to get .*SDP record",
             "bt_retry": r"Reconnecting services failed|Timed out waiting for reply from agent",
@@ -596,13 +646,43 @@ def self_test():
         _, details = journal("system", {source: source})
         assert details["bluetooth_1min"] == 2 and details["bluetooth_gaps"] == 3
         assert details["recent_by_source"] == {source: 2} and details["last_5min"] == 2
+        assert details["first_minute_by_source"] == {source: 1} and not details["other_sources"]
+
+    records = [
+        {"_TRANSPORT": "kernel", "__MONOTONIC_TIMESTAMP": "0"},
+        {"_SYSTEMD_UNIT": "polkit.service", "__MONOTONIC_TIMESTAMP": "59999999"},
+        {"SYSLOG_IDENTIFIER": "uwsm", "__MONOTONIC_TIMESTAMP": "60000000"},
+        {"_SYSTEMD_UNIT": "session-private.scope", "__MONOTONIC_TIMESTAMP": "100000000"},
+        {"_COMM": "private", "SYSLOG_IDENTIFIER": ["private"], "_TRANSPORT": "syslog"},
+    ]
+    rows = "\n".join(map(json.dumps, records))
+    with patch(__name__ + ".run", side_effect=["{}", rows]), patch.object(time, "monotonic", return_value=400):
+        _, details = journal("system", {})
+        assert details["errors"] == {"kernel": 1, "other": 4}
+        assert details["first_minute_by_source"] == {"kernel": 1, "other": 1}
+        assert details["recent_by_source"] == {"other": 1}
+        assert details["other_sources"] == {
+            "polkit.service": {"total": 1, "first_minute": 1, "last_5min": 0},
+            "uwsm": {"total": 1, "first_minute": 0, "last_5min": 0},
+            "session": {"total": 1, "first_minute": 0, "last_5min": 1},
+            "syslog": {"total": 1, "first_minute": 0, "last_5min": 0},
+        }
+        assert "private" not in json.dumps(details)
+    rows = json.dumps({"_SYSTEMD_USER_UNIT": "app-private.scope", "__MONOTONIC_TIMESTAMP": "2000000"})
+    with patch(__name__ + ".run", side_effect=["{}", rows]), patch.object(time, "monotonic", return_value=42):
+        _, details = journal("user", {})
+        assert details["other_sources"] == {"application": {"total": 1, "first_minute": 1, "last_5min": 1}}
 
     def filtered(*args, **kwargs):
         assert "--output-fields=PRIORITY" in args
+        if "-k" in args:
+            assert "--system" in args and "-p" in args and "err" in args
+            return "{}\n" if any(s.startswith("--grep=ACPI BIOS") for s in args) else ""
         return "{}\n{}\n" if any(s.startswith("--grep=bluetooth") for s in args) else ""
 
     with patch(__name__ + ".run", side_effect=filtered):
         assert journal_hints("user") == {"bluetooth": 2}
+        assert journal_hints("system") == {"bluetooth": 2, "kernel_acpi_bios": 1}
     with patch(__name__ + ".run", return_value="LISTEN 0 128 0.0.0.0:8888 *:*"):
         assert listeners()[0] == "FAIL"
     both = "th dport { 53, 853 } reject\nip daddr { 192.168.0.0/16 } accept"
