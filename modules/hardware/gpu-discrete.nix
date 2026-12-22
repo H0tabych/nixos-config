@@ -7,7 +7,18 @@
 # Зависимости: host-facts (my.host.gpu.discreteBusId/vramGiB) — только assertion (ARCH-3).
 _: {
   flake.modules.nixos.gpu-discrete =
-    { config, ... }:
+    {
+      config,
+      lib,
+      pkgs,
+      ...
+    }:
+    let
+      nvidia = config.hardware.nvidia;
+      driver = nvidia.package.out;
+      combined = "systemd-suspend-then-hibernate.service";
+      useSleepScript = nvidia.powerManagement.enable && !nvidia.powerManagement.kernelSuspendNotifier;
+    in
     {
       assertions = [
         {
@@ -46,5 +57,37 @@ _: {
       };
 
       boot.extraModprobeConfig = "options nvidia NVreg_EnableGpuFirmware=0";
+
+      # STO-6. В 26.11 NixOS подключает NVIDIA к suspend и hibernate по
+      # отдельности. При закрытии крышки systemd запускает третий юнит.
+      systemd.services = lib.mkIf useSleepScript {
+        nvidia-suspend-then-hibernate = {
+          description = "NVIDIA preparation for suspend then hibernate";
+          before = [ combined ];
+          requiredBy = [ combined ];
+          path = [ pkgs.kbd ];
+          serviceConfig = {
+            Type = "oneshot";
+            ExecStartPre = "${driver}/bin/nvidia-sleep.sh is-suspend-then-hibernate-supported";
+            ExecStart = "${driver}/bin/nvidia-sleep.sh suspend";
+          };
+        };
+        nvidia-resume = {
+          after = [ combined ];
+          requiredBy = [ combined ];
+          before = [ "suspend-then-hibernate.target" ];
+        };
+      };
+
+      # Между засыпанием и гибернацией systemd не запускает юниты повторно.
+      # Обработчик драйвера различает фазы по SYSTEMD_SLEEP_ACTION. Обычные
+      # suspend и hibernate оставляем штатным службам NixOS.
+      environment.etc."systemd/system-sleep/nvidia".source = lib.mkIf useSleepScript (
+        pkgs.writeShellScript "nvidia-combined-sleep" ''
+          if [ "$2" = suspend-then-hibernate ]; then
+            exec ${driver}/lib/systemd/system-sleep/nvidia "$@"
+          fi
+        ''
+      );
     };
 }
