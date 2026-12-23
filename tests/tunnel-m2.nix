@@ -39,6 +39,32 @@ let
   ruWebIp = "77.88.55.60";
   dnsDirectIp = "77.88.8.8";
 
+  # Сервер возвращает видимый ему адрес отправителя и содержимое датаграммы.
+  # Один запрос, без повторов и дополнительного пустого пакета при EOF у socat.
+  udpServer = pkgs.writeText "udp-echo.py" ''
+    import socket
+
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        sock.bind(("${webIp}", 7777))
+        while True:
+            data, peer = sock.recvfrom(65535)
+            sock.sendto(peer[0].encode() + b" " + data, peer)
+  '';
+  udpProbe = pkgs.writeText "udp-probe.py" ''
+    import socket
+
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        sock.settimeout(10)
+        sock.connect(("${webIp}", 7777))
+        sock.send(b"ping")
+        try:
+            reply = sock.recv(65535)
+        except TimeoutError:
+            raise SystemExit("M2-1: нет ответа UDP за 10 с")
+        if reply != b"${relayIp} ping":
+            raise SystemExit(f"M2-1: ожидался ответ от выхода ${relayIp} с данными ping, получено {reply!r}")
+  '';
+
   tunnelOptions = mode: { inherit mode; } // (variant.tunnel or { });
   tunnelName = variant.tunnel.interface.name or "tunnel0";
 
@@ -258,7 +284,6 @@ pkgs.testers.runNixOSTest {
           pkgs.curl
           pkgs.dnsutils
           pkgs.nftables
-          pkgs.socat
         ];
       };
 
@@ -312,6 +337,14 @@ pkgs.testers.runNixOSTest {
 
     web =
       { lib, ... }:
+      let
+        # network.target не ждёт назначения статических адресов eth1. Все три
+        # сервера привязаны к этим адресам и могут упасть на bind при загрузке.
+        afterAddresses = {
+          requires = [ "network-addresses-eth1.service" ];
+          after = [ "network-addresses-eth1.service" ];
+        };
+      in
       {
         virtualisation.vlans = [ 2 ];
         networking = {
@@ -392,10 +425,11 @@ pkgs.testers.runNixOSTest {
           '';
         };
 
-        systemd.services.udp-echo = {
-          after = [ "network.target" ];
+        systemd.services.nginx = afterAddresses;
+        systemd.services.coredns = afterAddresses;
+        systemd.services.udp-echo = afterAddresses // {
           wantedBy = [ "multi-user.target" ];
-          serviceConfig.ExecStart = "${lib.getExe pkgs.socat} UDP-LISTEN:7777,fork,reuseaddr,bind=${webIp} EXEC:${pkgs.coreutils}/bin/cat";
+          serviceConfig.ExecStart = "${pkgs.python3}/bin/python3 ${udpServer}";
         };
       };
   };
@@ -486,8 +520,9 @@ pkgs.testers.runNixOSTest {
 
       ${lib.optionalString (!(variant.legacyCore or false)) ''
         with subtest("M2-1: UDP"):
-            echo = client.succeed("echo ping | timeout 10 socat -t5 - UDP:${webIp}:7777").strip()
-            assert echo == "ping", f"UDP через туннель: {echo!r}"
+            web.wait_for_unit("udp-echo.service")
+            web.wait_until_succeeds("ss -Hlun 'sport = :7777' | grep -Fq '${webIp}:7777 '", timeout=10)
+            client.succeed("${pkgs.python3}/bin/python3 ${udpProbe}")
       ''}
 
       with subtest("M2-8: контейнеры выходят через туннель и видят друг друга"):
