@@ -1,0 +1,425 @@
+# R9.12. «just check-session» — A7, A10, A13, AI-A4, AI-A5 и локальные признаки M2 (VPN-A9).
+"""Диагностика Ollama, наблюдение за запуском игры или тремя ручными гибернациями."""
+import argparse
+import datetime as dt
+import http.client
+import json
+import os
+import re
+import runpy
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+from types import SimpleNamespace
+
+host = SimpleNamespace(**runpy.run_path(str(Path(__file__).with_name("check-host.py"))))
+gpu = SimpleNamespace(**runpy.run_path(str(Path(__file__).with_name("check-gpu.py"))))
+HIBERNATE = "systemd-hibernate.service"
+POST = "inference-post-resume.service"
+NETWORK = ("NetworkManager.service", "systemd-resolved.service", "nftables.service",
+           "tunnel-routes.service", "tunnel-xray.service")
+
+
+def boot():
+    return time.clock_gettime(time.CLOCK_BOOTTIME)
+
+
+def gamemode():
+    # GameMode 1.8.2 возвращает 0 в обоих состояниях.
+    status = host.run("gamemoded", "-s").strip()
+    if status not in ("gamemode is active", "gamemode is inactive"):
+        raise host.Unavailable
+    return status == "gamemode is active"
+
+
+def graphics_clients(clients, samples):
+    # gamemodelist: PID PPID USER NI PSR COMMAND. pmon -s u: gpu pid type sm ...
+    pids = {m[1] for m in re.finditer(r"^\s*([1-9]\d*)\s+\d+\s+", clients, re.M)}
+    return {m[1] for m in re.finditer(r"^\s*\d+\s+([1-9]\d*)\s+(?:C\+)?G\s+([1-9]\d*)\s+", samples, re.M)
+            if m[1] in pids and int(m[2]) <= 100}
+
+
+def observe_game(checks):
+    # Имена, PID и содержимое maps не сохраняются. Загруженная библиотека
+    # не доказывает, что пользователь видит оверлей.
+    checks["nvidia"] = {"status": "SKIP", "reason": "no-matching-gpu-sample"}
+    checks["mangohud-library"] = {"status": "SKIP", "reason": "not-observed"}
+    end = time.monotonic() + 90
+    while time.monotonic() < end and gamemode():
+        try:
+            clients = host.run("gamemodelist")
+            samples = host.run("nvidia-smi", "pmon", "-s", "u", "-c", "2")
+            for pid in graphics_clients(clients, samples):
+                maps = Path("/proc") / pid / "maps"
+                try:
+                    if maps.stat().st_uid != os.getuid():
+                        continue
+                    checks["nvidia"] = {"status": "PASS"}
+                    with maps.open(errors="replace") as stream:
+                        if any(re.search(r"/libMangoHud(?:_opengl)?\.so$", line) for line in stream):
+                            checks["mangohud-library"] = {"status": "PASS"}
+                            return
+                except OSError:
+                    # Лаунчер мог уже завершиться. Проверим остальные процессы.
+                    continue
+        except (host.Unavailable, OSError, subprocess.TimeoutExpired):
+            break
+        time.sleep(1)
+
+
+def fim(index):
+    gpu.preflight()
+    first, _ = gpu.generate(index)
+    return {"status": "PASS", "first_ms": round(first, 2), "vram_bytes": gpu.gpu_bytes()}
+
+
+def wait_release(start):
+    # Время загрузки тоже входит в лимит. Берём более раннюю границу из
+    # expires_at Ollama и штатных 5 минут, оставляем запас до авто-выгрузки.
+    initial = gpu.models("ps")
+    if len(initial) != 1 or initial[0].get("name") != gpu.MODEL:
+        raise gpu.Busy("model-changed")
+    expires = dt.datetime.fromisoformat(initial[0]["expires_at"]).timestamp()
+    deadline = min(start + 300, boot() + expires - time.time()) - 15
+    active = None
+    print("FIM на GPU. Запустите игру с GameMode и MangoHud в ближайшие 4 минуты.", flush=True)
+    while boot() < deadline:
+        if active is None and gamemode():
+            active = boot()
+        rows = gpu.models("ps")
+        now = boot()
+        if now >= deadline:
+            break
+        if active is not None and now - active > 10:
+            raise gpu.ProbeError("release-timeout")
+        if not rows:
+            if active is None:
+                raise gpu.Busy("unloaded-before-gamemode")
+            if not gamemode():
+                raise gpu.Busy("gamemode-ended")
+            return {"status": "PASS", "unloaded_by_s": round(now - start, 2),
+                    "after_active_s": round(now - active, 2),
+                    "before_expiry_s": round(deadline + 15 - now, 2)}
+        if len(rows) != 1 or rows[0].get("name") != gpu.MODEL:
+            raise gpu.Busy("model-changed")
+        time.sleep(0.5)
+    raise gpu.Busy("expiry-too-close")
+
+
+def game(checks):
+    if gamemode():
+        raise gpu.Busy("gamemode-already-active")
+    start = boot()
+    checks["before"] = fim(1)
+    if gamemode():
+        raise gpu.Busy("gamemode-started-too-early")
+    checks["release"] = wait_release(start)
+    print("Модель выгружена. Проверьте игру и оверлей, затем выйдите из игры.", flush=True)
+    observe_game(checks)
+    input("После полного выхода из игры нажмите Enter. ")
+    if gamemode():
+        raise gpu.Busy("gamemode-still-active")
+    checks["after"] = fim(2)
+
+
+def finished(unit, armed, last_awake):
+    # oneshot может быть уже выгружен systemd. Тогда проверяем только события
+    # менеджера PID 1 о начале и успешном окончании одной новой задачи.
+    fields = "Id,Result,ExecMainCode,ExecMainStatus,ExecMainStartTimestampMonotonic,ExecMainExitTimestampMonotonic"
+    row = host.unit_properties("system", fields, [unit])[unit]
+    start = int(row.get("ExecMainStartTimestampMonotonic", 0)) / 1e6
+    end = int(row.get("ExecMainExitTimestampMonotonic", 0)) / 1e6
+    if start >= armed and end >= max(start, last_awake):
+        if row.get("Result") != "success" or row.get("ExecMainCode") != "1" or row.get("ExecMainStatus") != "0":
+            raise gpu.ProbeError("unit-failed")
+        return True
+    events = host.run("journalctl", "--system", "-b", "--no-pager", "-n", "16", "-o", "json",
+                      "--output-fields=MESSAGE_ID,JOB_ID", "_PID=1", "UNIT=" + unit)
+    job = None
+    for line in events.splitlines():
+        event = json.loads(line)
+        stamp = int(event["__MONOTONIC_TIMESTAMP"]) / 1e6
+        if stamp < armed:
+            continue
+        if event.get("MESSAGE_ID") == "7d4958e842da4a758f6c1cdc7b36dcc5":
+            job = event.get("JOB_ID")
+        if job and event.get("JOB_ID") == job and stamp >= last_awake:
+            if event.get("MESSAGE_ID") == "39f53479d3a045ac8e11786248231fbf":
+                return True
+    return False
+
+
+def network():
+    records = host.unit_properties("system", "Id,ActiveState,Result", NETWORK)
+    # Правила и таблица 7777 остаются и без связи. Нужен также маршрут
+    # на поднятом физическом интерфейсе, без отправки пакетов наружу.
+    routes = json.loads(host.run("ip", "-j", "-4", "route", "show", "table", "main", "default"))
+    uplink = any(row.get("dst") == "default" and row.get("dev", "").startswith(("wl", "en", "eth"))
+                 and row.get("type", "unicast") == "unicast" and "linkdown" not in row.get("flags", [])
+                 for row in routes)
+    active = all(records[name].get("ActiveState") == "active" and records[name].get("Result") == "success"
+                 for name in NETWORK)
+    return uplink and active and host.routes()[0] == "PASS" and host.dns()[0] == "PASS"
+
+
+def wait_network(last_awake):
+    while time.monotonic() - last_awake <= 30:
+        try:
+            if network():
+                elapsed = time.monotonic() - last_awake
+                if elapsed <= 30:
+                    return {"status": "PASS", "ready_by_s": round(elapsed, 3)}
+                break
+        except (host.Unavailable, OSError, subprocess.TimeoutExpired):
+            pass
+        time.sleep(0.5)
+    raise gpu.ProbeError("m2-not-confirmed-in-30s")
+
+
+def resume(checks):
+    if not network():
+        raise gpu.Busy("m2-baseline")
+    armed = time.monotonic()
+    delta = boot() - armed
+    last = armed
+    print("Переведите ноутбук в гибернацию вручную из другого терминала. Жду до 10 минут.", flush=True)
+    while time.monotonic() - armed < 600:
+        time.sleep(0.2)
+        current = boot()
+        now = time.monotonic()
+        gap = current - now - delta
+        if gap >= 1:
+            break
+        last = now
+    else:
+        raise gpu.Busy("sleep-not-observed")
+    # Отсчёт от последней точки до сна консервативен при заморозке user.slice.
+    checks["sleep-gap"] = {"status": "PASS", "gap_s": round(gap, 2)}
+    try:
+        checks["m2-local"] = wait_network(last)
+    except gpu.ProbeError as error:
+        checks["m2-local"] = {"status": "FAIL", "reason": str(error)}
+    for name in (HIBERNATE, POST):
+        while not finished(name, armed, last):
+            if time.monotonic() - last > 90:
+                raise gpu.Busy("unconfirmed-" + name)
+            time.sleep(1)
+        checks[name] = {"status": "PASS"}
+    gpu.collect("quick", checks)
+
+
+def gpu_journal():
+    # journalctl фильтрует сообщения сам. В отчёт идут только счётчики
+    # за загрузку и время событий, включая предыдущие запуски службы.
+    units = ("-u", "ollama.service", "-u", "inference-gpu-ready.service")
+    if not host.run("journalctl", "--system", "-b", *units, "-q", "--no-pager",
+                    "-n", "1", "-o", "json", "--output-fields=PRIORITY").strip():
+        raise host.Unavailable
+    counts = host.matches("system", {
+        "prepare_warning": "inference-gpu-ready:",
+        "cpu": r'inference compute.*(?:library|id)="?cpu\b',
+        "cuda": r'inference compute.*library="?cuda\b',
+        "discovery_failed": "native GPU discovery failed|cuInit failed|cuDeviceGetCount failed|no compatible GPUs",
+        "zero_layers": r"offloaded 0/\d+|layers\.offload=0\b",
+        "cuda_error": "CUDA error|failed to initialize CUDA|failed to load.*libcuda|cuda driver.*error",
+    }, *units)
+    times = {}
+    for label, filters in (
+        ("prepared", ("_PID=1", "UNIT=inference-gpu-ready.service", "MESSAGE_ID=39f53479d3a045ac8e11786248231fbf")),
+        ("ollama", ("_PID=1", "UNIT=ollama.service", "MESSAGE_ID=7d4958e842da4a758f6c1cdc7b36dcc5")),
+        ("nvidia", ("-k", "--grep=NVRM: loading")),
+        ("uvm", ("-k", "--grep=nvidia[-_]uvm: Loaded")),
+    ):
+        rows = host.run("journalctl", "--system", "-b", *filters, "-q", "--no-pager",
+                        "--case-sensitive=no", "-n", "500", "-o", "json",
+                        "--output-fields=PRIORITY", empty_ok=True)
+        if rows.strip():
+            times[label] = min(int(json.loads(row)["__MONOTONIC_TIMESTAMP"]) for row in rows.splitlines()) // 1000
+    return "PASS", {"matches": counts, "first_ms_since_boot": times}
+
+
+def diagnose(checks):
+    # Сначала сама Ollama, чтобы nvidia-smi и проба CUDA не прогрели драйвер.
+    # Чужую нагрузку не вытесняем. Если FIM уже в памяти, проверяем её без запроса.
+    try:
+        if gpu.models("ps"):
+            checks["resident"] = {"status": "PASS", "vram_bytes": gpu.gpu_bytes()}
+            raise gpu.Busy("model-already-loaded")
+        checks["inference"] = fim(0)
+    except gpu.Busy as error:
+        checks["inference"] = {"status": "SKIP", "reason": str(error)}
+        return
+    except gpu.ProbeError as error:
+        checks["inference"] = {"status": "FAIL", "reason": str(error)}
+    try:
+        gpu.cuda()
+        checks["cuda"] = {"status": "PASS"}
+    except gpu.ProbeError as error:
+        checks["cuda"] = {"status": "FAIL", "reason": str(error)}
+
+
+def save(path, mode, cycles):
+    # Заменяется только наш собственный промежуточный отчёт в каталоге 0700.
+    with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False, encoding="utf-8") as file:
+        json.dump({"collected": dt.datetime.now().astimezone().isoformat(timespec="seconds"),
+                   "mode": mode, "cycles": cycles}, file, indent=2)
+        file.write("\n")
+    os.replace(file.name, path)
+
+
+def collect(mode, path):
+    cycles = []
+    for index in range(3 if mode == "resume" else 1):
+        print(f"Проба {index + 1}", flush=True)
+        checks = {}
+        cycles.append(checks)
+        try:
+            if mode == "resume":
+                # После quick предыдущего цикла наша модель может оставаться
+                # в VRAM до штатной выгрузки inference-pre-sleep.
+                if index == 0:
+                    gpu.preflight()
+                elif gpu.models("ps"):
+                    gpu.gpu_bytes()
+                resume(checks)
+            elif mode == "diagnose":
+                try:
+                    diagnose(checks)
+                finally:
+                    host.probe(checks, "journal-read", gpu_journal)
+            else:
+                game(checks)
+        except gpu.Busy as error:
+            checks["stop"] = {"status": "SKIP", "reason": str(error)}
+        except gpu.ProbeError as error:
+            checks["stop"] = {"status": "FAIL", "reason": str(error)}
+        except (EOFError, KeyboardInterrupt):
+            checks["stop"] = {"status": "SKIP", "reason": "interrupted"}
+        except (host.Unavailable, FileNotFoundError, PermissionError):
+            checks["stop"] = {"status": "SKIP", "reason": "unavailable"}
+        except (OSError, ValueError, TypeError, KeyError, subprocess.TimeoutExpired, http.client.HTTPException):
+            checks["stop"] = {"status": "FAIL", "reason": "io-or-format"}
+        save(path, mode, cycles)
+        for label, item in checks.items():
+            print(item["status"], label, item.get("reason", ""))
+        print(path, flush=True)
+        states = {item["status"] for item in checks.values()}
+        if states != {"PASS"}:
+            return 1 if "FAIL" in states else 2
+    return 0
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("mode", choices=("diagnose", "game", "resume", "self-test"))
+    mode = parser.parse_args().mode
+    if mode == "self-test":
+        self_test()
+        return 0
+    if (os.getuid() == 0 or not sys.stdin.isatty() or not sys.stdout.isatty()
+            or Path("/proc/1/comm").read_text().strip() != "systemd"):
+        parser.error("нужен интерактивный терминал хоста от обычного пользователя")
+    os.umask(0o077)
+    parent = Path.home() / "g9-probe"
+    try:
+        parent.mkdir(mode=0o700, exist_ok=True)
+        info = parent.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022:
+            raise OSError
+        path = Path(tempfile.mkdtemp(prefix="session-R9.12-", dir=parent)) / "report.json"
+        return collect(mode, path)
+    except OSError:
+        parser.error("нельзя безопасно записать отчёт в ~/g9-probe/")
+
+
+def self_test():
+    from unittest.mock import patch
+
+    def rejected(reason, fn, *args):
+        try:
+            fn(*args)
+        except gpu.ProbeError as error:
+            assert str(error) == reason
+        else:
+            raise AssertionError(reason)
+
+    with patch.object(host, "run", side_effect=["gamemode is inactive\n", "gamemode is active\n"]):
+        assert not gamemode() and gamemode()
+    clients = "  PID PPID USER NI PSR COMMAND\n 123 1 private 0 2 private"
+    samples = "0 123 G 3 1 - private\n0 234 G 12 - private"
+    assert graphics_clients(clients, samples) == {"123"}
+    assert not graphics_clients(clients, "0 123 C 10 -\n0 123 G - -\n0 123 G 0 -\n0 456 G 8 -")
+    target = {"name": gpu.MODEL, "expires_at": "1970-01-01T00:05:00Z"}
+    for active, now, reason in ((True, 5, ""), (True, 285, "expiry-too-close"),
+                                (False, 5, "unloaded-before-gamemode"), (True, 16, "release-timeout")):
+        with patch.object(gpu, "models", side_effect=[[target], []]), patch("builtins.print"), \
+                patch(__name__ + ".gamemode", return_value=active), patch.object(time, "time", return_value=0), \
+                patch(__name__ + ".boot", side_effect=[0, 4, 5, now] if active else [0, 4, now]):
+            if reason:
+                rejected(reason, wait_release, 0)
+            else:
+                assert wait_release(0)["before_expiry_s"] == 295
+    row = {"ExecMainStartTimestampMonotonic": "11000000", "ExecMainExitTimestampMonotonic": "13000000",
+           "ExecMainCode": "1", "ExecMainStatus": "0", "Result": "success"}
+    with patch.object(host, "unit_properties", return_value={HIBERNATE: row}), \
+            patch.object(host, "run", return_value="") as journal:
+        assert finished(HIBERNATE, 10, 12)
+        assert not finished(HIBERNATE, 12, 12) and not finished(HIBERNATE, 10, 14)
+        row["Result"] = "exit-code"
+        rejected("unit-failed", finished, HIBERNATE, 10, 12)
+        row.clear()
+        start = '{"__MONOTONIC_TIMESTAMP":"11000000","JOB_ID":"1","MESSAGE_ID":"7d4958e842da4a758f6c1cdc7b36dcc5"}'
+        end = '{"__MONOTONIC_TIMESTAMP":"13000000","JOB_ID":"1","MESSAGE_ID":"39f53479d3a045ac8e11786248231fbf"}'
+        journal.return_value = start + "\n" + end
+        assert finished(HIBERNATE, 10, 12)
+        journal.return_value = start + "\n" + end.replace('"1"', '"2"')
+        assert not finished(HIBERNATE, 10, 12)
+    units = {name: {"ActiveState": "active", "Result": "success"} for name in NETWORK}
+    with patch.object(host, "unit_properties", return_value=units), patch.object(host, "run") as ip, \
+            patch.object(host, "routes", return_value=("PASS", {})), patch.object(host, "dns", return_value=("PASS", {})):
+        ip.return_value = '[{"dst":"default","dev":"wlan0","flags":["linkdown"]}]'
+        assert not network()
+        ip.return_value = '[{"dst":"default","dev":"tunnel0"}]'
+        assert not network()
+        ip.return_value = '[{"dst":"default","dev":"enp4s0"}]'
+        assert network()
+    with patch(__name__ + ".network", return_value=True), \
+            patch.object(time, "monotonic", side_effect=[10, 40, 10, 40.001]):
+        assert wait_network(10)["ready_by_s"] == 30
+        rejected("m2-not-confirmed-in-30s", wait_network, 10)
+    with patch(__name__ + ".resume") as cycle, patch.object(gpu, "preflight"), \
+            patch.object(gpu, "models", return_value=[target]), patch.object(gpu, "gpu_bytes"), \
+            patch(__name__ + ".save") as write, patch("builtins.print"):
+        cycle.side_effect = lambda data: data.update({"quick": {"status": "PASS"}})
+        assert collect("resume", None) == 0 and write.call_count == cycle.call_count == 3
+        cycle.side_effect = gpu.ProbeError("unit-failed")
+        assert collect("resume", None) == 1 and write.call_count == cycle.call_count == 4
+    event = '{"__MONOTONIC_TIMESTAMP":"19005","PRIORITY":"6"}'
+    with patch.object(host, "run", side_effect=[event, "", event + "\n" + event.replace("19005", "12004"), "", event]), \
+            patch.object(host, "matches", return_value={"cpu": 1}):
+        assert gpu_journal() == ("PASS", {"matches": {"cpu": 1}, "first_ms_since_boot": {"ollama": 12, "uvm": 19}})
+    with patch.object(host, "run", return_value=""):
+        checks = {}
+        host.probe(checks, "journal-read", gpu_journal)
+        assert checks["journal-read"]["status"] == "SKIP"
+    with patch.object(gpu, "models") as models, patch.object(gpu, "cuda") as cuda, \
+            patch.object(gpu, "generate") as generate, patch.object(gpu, "gpu_bytes") as vram:
+        checks = {}
+        models.return_value = [target]
+        vram.side_effect = gpu.ProbeError("not-fully-on-gpu")
+        diagnose(checks)
+        assert checks["inference"]["status"] == "FAIL" and checks["cuda"]["status"] == "PASS"
+        generate.assert_not_called()
+        vram.side_effect = gpu.Busy("model-changed")
+        checks = {}
+        diagnose(checks)
+        assert checks["inference"]["status"] == "SKIP" and cuda.call_count == 1
+        generate.assert_not_called()
+    print("check-session self-test OK")
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
