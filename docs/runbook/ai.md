@@ -443,6 +443,45 @@ Python-примеры (`claude` — вне списка разрешённых �
 | Claude Code, Codex и dsh | Из обычного терминала хоста через `agent-launcher` повторить оба режима на тестовом проекте, общие MCP, Playwright и сетевую изоляцию. У Claude дополнительно проверить возврат в фоновую сессию (AI-A12, AI-A16, AI-A18, AI-A20) |
 | dsh | Проверить политику профилей `web` и `headless`. Родные поиск и загрузка страниц работают, телеметрия, выгрузка журнала и перечня пакетов отключены. Повторить локальную и живую пробы изображений по §6 (AI-A17). Живой запрос платный, его выполняет владелец |
 
+### Запуск dsh и Playwright на 26.11
+
+В терминале нужного проекта выполнить `agent-launcher dsh` без аргументов.
+Лаунчер запускает профиль `web` с `--no-open` и публикует порт на loopback.
+Открыть в браузере полную ссылку из строки `dsh web` и оставить терминал
+открытым. Ссылка содержит токен текущего процесса. Не копировать её в чат,
+отчёты и снимки экрана. После остановки через Ctrl+C при следующем запуске
+использовать новую ссылку. Проверить появление кнопки создания сессии.
+
+При ошибке `Browser userDataDir is not supported in isolated mode` проверить
+запуск MCP отдельно. В [пакете 0.0.84](https://github.com/NixOS/nixpkgs/blob/1fbe61b5b2777efca71359c92e61e1a638760997/pkgs/by-name/pl/playwright-mcp/package.nix)
+пустая `PLAYWRIGHT_MCP_USER_DATA_DIR` включает изоляцию ещё до чтения
+`--user-data-dir`. [Обёртка](../../modules/ai/_code-context-playwright.nix)
+передаёт каталог профиля через окружение и явно задаёт режим окна по сокету
+Wayland. Сохраняются прежние каталоги состояния каждого агента. Снимки
+с автоматическим именем попадают в `state/playwright-mcp/output`.
+Явное относительное имя файла отсчитывается от рабочего каталога проекта.
+
+Проверка из корня репозитория без ключей и обращений к модели
+
+```sh
+nix build --no-link .#checks.x86_64-linux.playwright-stdio
+```
+
+До применения поколения можно собрать только обёртку и подставить её
+в `PATH` одного запуска. Выполнить из нужного проекта в терминале хоста
+
+```sh
+PW=$(cd ~/nixos-config && nix build --offline --no-link --print-out-paths \
+  --no-write-lock-file --impure --expr '
+    let pkgs = (builtins.getFlake (toString ./.)).inputs.nixpkgs.legacyPackages.x86_64-linux;
+    in pkgs.callPackage ./modules/ai/_code-context-playwright.nix { }
+  ') && PATH="$PW/bin:$PATH" agent-launcher dsh
+```
+
+После применения поколения достаточно обычного `agent-launcher dsh`.
+Для AI-A16 отдельно проверить вызовы `browser_navigate` и `browser_snapshot`.
+Доступность страницы dsh сама по себе не подтверждает запуск MCP.
+
 ### Закрытие крышки и NVIDIA на 26.11
 
 На `sgms-laptop` закрытие крышки запускает `suspend-then-hibernate`.
