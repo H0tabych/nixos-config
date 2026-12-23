@@ -44,11 +44,17 @@ JOURNAL_PROCESSES = PROCESSES | {
     "blueman-applet", "bluetoothd", "systemd", "dbus-broker", "dbus-daemon", "wireplumber",
     "pipewire", "uwsm", "kded6", "xdg-desktop-por", "NetworkManager", "systemd-udevd",
     "systemd-logind", "polkitd", "sddm", "sddm-helper", "wpa_supplicant", "obexd",
+    "gamemoded", "gamemoderun", "pkexec", "xkbcomp", "xdg-dbus-proxy", "gamescope",
+    "eww", "hypridle", "hyprpaper", "mako", "cliphist", "swayosd-server", "udiskie",
+    "pasta", "pasta.avx2",
 }
 JOURNAL_UNITS = {
     "dbus.service", "dbus-broker.service", "systemd-udevd.service", "systemd-logind.service",
     "polkit.service", "rtkit-daemon.service", "wpa_supplicant.service", "obex.service",
     "xdg-desktop-portal-gtk.service", "xdg-document-portal.service", XDG_APPLET,
+    "gamemoded.service", "mpris-proxy.service", "fumon.service", "dconf.service",
+    "wayland-wm-app-daemon.service", "wayland-session-waitenv.service",
+    "xdg-permission-store.service", "xdg-desktop-portal-rewrite-launchers.service",
 }
 
 
@@ -243,6 +249,11 @@ def other_origin(rec, field):
     unit = rec.get(field)
     if isinstance(unit, str) and unit in JOURNAL_UNITS:
         return unit
+    if isinstance(unit, str) and field == "_SYSTEMD_USER_UNIT":
+        if unit.startswith(("wayland-wm@", "wayland-wm-env@")):
+            return "compositor"
+        if unit.startswith("gvfs-"):
+            return "gvfs"
     for key in ("_COMM", "SYSLOG_IDENTIFIER"):
         value = rec.get(key)
         if isinstance(value, str) and value in JOURNAL_PROCESSES:
@@ -343,7 +354,28 @@ def journal_hints(scope, other_sources):
             "acpi_ecav": r"ACPI BIOS Error.*HEC\.ECAV",
             "acpi_fan": r"acpi-fan.*failed to restore",
         })
+    elif scope == "user":
+        patterns.update({
+            "permission": r"permission denied|access denied|operation not permitted|not authorized",
+            "missing_file": r"no such file or directory|file not found",
+            "session_bus": r"org\.freedesktop\.DBus\.Error|failed to (?:connect to|acquire).*bus",
+            "display": r"xkbcomp|xwayland|wayland display|wl_display",
+        })
     counts = matches(scope, patterns, "-p", "err")
+    if scope == "user":
+        # pasta может наследовать юнит сеанса. Уточняем источник по идентификатору syslog.
+        counts.update(matches(scope, {
+            "pasta_udp_socket": r"\(UDP flow\): Couldn't open flow specific socket",
+            "pasta_address_busy": r"Address already in use",
+        }, "-p", "err", "-t", "pasta", "-t", "pasta.avx2"))
+    if scope == "user" and "gamemoded.service" in other_sources:
+        counts.update(matches(scope, {
+            "game_power": r"governor|RAPL|CPU and iGPU power|energy used|gpuclockctl",
+            "game_priority": r"ioprio|IO priority|renice|getpriority|SCHED_ISO|pin thread",
+            "game_client": r"known client|register client|unknown process|executable for|wine loader|process environment",
+            "game_helper": r"external process|script \[|split_lock_mitigate|pkexec",
+            "game_inhibit": r"\b(?:Un)?Inhibit\b|org\.freedesktop\.ScreenSaver",
+        }, "-p", "err", "_SYSTEMD_USER_UNIT=gamemoded.service"))
     if "dbus-broker.service" in other_sources:
         field = "_SYSTEMD_USER_UNIT" if scope == "user" else "_SYSTEMD_UNIT"
         counts.update(matches(scope, {
@@ -1050,8 +1082,27 @@ def self_test():
         _, details = journal("user", {})
         assert details["other_sources"] == {"application": {"total": 1, "first_minute": 1, "last_5min": 1}}
 
+    records = [
+        {"_SYSTEMD_USER_UNIT": "gamemoded.service", "_COMM": "gamemoded"},
+        {"_SYSTEMD_USER_UNIT": "wayland-wm@private.service", "_COMM": "pasta.avx2"},
+        {"_SYSTEMD_USER_UNIT": "gvfs-private.service", "SYSLOG_IDENTIFIER": "private"},
+        {"_SYSTEMD_USER_UNIT": "private.service", "_COMM": "private", "MESSAGE": "private"},
+    ]
+    with patch(__name__ + ".run", side_effect=["{}", "\n".join(map(json.dumps, records))]):
+        _, details = journal("user", {})
+        assert set(details["other_sources"]) == {"gamemoded.service", "compositor", "gvfs", "other-unit"}
+        assert details["processes"] == {"gamemoded": 1, "pasta.avx2": 1}
+        assert "private" not in json.dumps(details)
+
     def filtered(*args, **kwargs):
         assert "--output-fields=PRIORITY" in args
+        if any(s.startswith("--grep=governor") for s in args):
+            assert "--user" in args and "_SYSTEMD_USER_UNIT=gamemoded.service" in args and "err" in args
+            return "{}\n"
+        if any(s.startswith("--grep=Address already in use") for s in args):
+            assert "--user" in args and "err" in args and "pasta" in args and "pasta.avx2" in args
+            assert args.count("-t") == 2
+            return ""
         if any(s.startswith("--grep=Ignoring duplicate name") for s in args):
             field = "_SYSTEMD_USER_UNIT" if "--user" in args else "_SYSTEMD_UNIT"
             assert field + "=dbus-broker.service" in args
@@ -1067,6 +1118,7 @@ def self_test():
     with patch(__name__ + ".run", side_effect=filtered):
         assert matches("system", WIFI_EVENTS, "_SYSTEMD_UNIT=wpa_supplicant.service") == {"disconnected": 1}
         assert journal_hints("user", {}) == {"bluetooth": 2}
+        assert journal_hints("user", {"gamemoded.service"}) == {"bluetooth": 2, "game_power": 1}
         services = {"dbus-broker.service", "wpa_supplicant.service"}
         assert journal_hints("user", services) == {"bluetooth": 2, "dbus_duplicate": 1}
         assert journal_hints("system", services) == {
