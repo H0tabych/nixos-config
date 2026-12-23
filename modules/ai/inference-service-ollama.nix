@@ -58,26 +58,36 @@
         echo "inference-release: модели не выгрузились за 10 с" >&2
       '';
 
-      # Ollama определяет GPU один раз, при старте. На загрузке он стартует раньше, чем udev
-      # поднял модуль NVIDIA и появились устройства (2026-11-06: обнаружение в 13:02:34.9, а
-      # nvidia_uvm и nvidia-drm загрузились в 13:02:35), и сервис молча оставался на CPU до
-      # первого перезапуска (AI-INF-6, AI-A5: «без ручных действий»). Поэтому перед стартом
-      # ждём драйвер с ограничением по времени и подгружаем nvidia_uvm — как post-resume ниже.
-      # Нет драйвера за отведённое время — старт не блокируется: сервис работает на CPU, а
-      # причина остаётся в журнале.
+      # AI-INF-6. Ollama обнаруживает GPU при старте. udev создаёт узлы NVIDIA и UVM
+      # асинхронно. Ограничиваем ожидание, при отказе оставляем диагностику и запуск на CPU.
       gpuReady = pkgs.writeShellScript "inference-gpu-ready" ''
-        wait_for() { # условие, секунды
-          for _ in $(${pkgs.coreutils}/bin/seq 1 $(( $2 * 10 ))); do
-            eval "$1" && return 0
+        wait_for() { # функция проверки, секунды
+          for ((i=0; i < $2 * 10; i++)); do
+            "$1" && return 0
             ${pkgs.coreutils}/bin/sleep 0.1
           done
           return 1
         }
-        wait_for '[ "$(${pkgs.coreutils}/bin/cat /sys/module/nvidia/initstate 2>/dev/null)" = live ]' 30 \
+        driver_live() {
+          [ "$(${pkgs.coreutils}/bin/cat /sys/module/nvidia/initstate 2>/dev/null)" = live ]
+        }
+        allowed_device() {
+          # После перезагрузки UVM старый узел может ещё иметь прежний major.
+          local major
+          [ -c "$1" ] && major=$(${pkgs.coreutils}/bin/stat -Lc %Hr "$1") &&
+            ${pkgs.gnugrep}/bin/grep -qE "^[[:space:]]*''${major}[[:space:]]+$2$" /proc/devices
+        }
+        devices_ready() {
+          allowed_device /dev/nvidiactl nvidiactl &&
+            allowed_device /dev/nvidia0 nvidiactl &&
+            allowed_device /dev/nvidia-uvm nvidia-uvm
+        }
+        wait_for driver_live 30 \
           || { echo "inference-gpu-ready: драйвер NVIDIA не поднялся за 30 с, сервис стартует без GPU" >&2; exit 0; }
-        ${pkgs.kmod}/bin/modprobe nvidia_uvm || true
-        wait_for '[ -e /dev/nvidia-uvm ]' 10 \
-          || echo "inference-gpu-ready: /dev/nvidia-uvm не появился за 10 с" >&2
+        ${pkgs.kmod}/bin/modprobe nvidia_uvm \
+          || echo "inference-gpu-ready: не удалось загрузить nvidia_uvm" >&2
+        wait_for devices_ready 10 \
+          || echo "inference-gpu-ready: устройства NVIDIA или их группы не готовы за 10 с" >&2
       '';
     in
     {
@@ -107,10 +117,21 @@
             after = config.my.tunnel.route.restartUnits or [ ];
           };
 
-      # "+": модуль грузит root, основной процесс остаётся в песочнице сервиса.
-      systemd.services.ollama.serviceConfig.ExecStartPre = lib.mkIf (gpu.compute == "cuda") [
-        "+${gpuReady}"
-      ];
+      # DevicePolicy=closed применяет DeviceAllow до ExecStartPre. Если загрузить
+      # nvidia_uvm внутри юнита Ollama, systemd уже пропустил группу char-nvidia-uvm.
+      # Без RemainAfterExit подготовка повторяется и при новом старте после сна.
+      systemd.services.inference-gpu-ready = lib.mkIf (gpu.compute == "cuda") {
+        description = "Prepare NVIDIA devices before Ollama sandbox setup";
+        serviceConfig = {
+          Type = "oneshot";
+          ExecStart = gpuReady;
+          TimeoutStartSec = "45s";
+        };
+      };
+      systemd.services.ollama = lib.mkIf (gpu.compute == "cuda") {
+        wants = [ "inference-gpu-ready.service" ];
+        after = [ "inference-gpu-ready.service" ];
+      };
 
       # AI-INF-8: каталог моделей лежит на томе данных, а не в состоянии сервиса, поэтому его
       # владелец должен быть известен заранее. При DynamicUser UID выбирается при старте, и
@@ -176,6 +197,8 @@
         script = ''
           rc=0
           systemctl stop ollama.service || rc=1
+        ''
+        + lib.optionalString (gpu.compute == "cuda") ''
           if [ -d /sys/module/nvidia_uvm ] && ! ${pkgs.kmod}/bin/rmmod nvidia_uvm; then
             echo "inference-post-resume: nvidia_uvm не выгрузился (модуль занят?), GPU после resume может быть недоступен" >&2
             rc=1
@@ -184,6 +207,8 @@
             echo "inference-post-resume: nvidia_uvm не загрузился" >&2
             rc=1
           }
+        ''
+        + ''
           systemctl start ollama.service || rc=1
           exit $rc
         '';
