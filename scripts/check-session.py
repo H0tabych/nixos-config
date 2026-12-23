@@ -86,39 +86,96 @@ def gamemode():
     return status == "gamemode is active"
 
 
-def graphics_clients(clients, samples):
-    # gamemodelist: PID PPID USER NI PSR COMMAND. pmon -s u: gpu pid type sm ...
-    pids = {m[1] for m in re.finditer(r"^\s*([1-9]\d*)\s+\d+\s+", clients, re.M)}
-    return {m[1] for m in re.finditer(r"^\s*\d+\s+([1-9]\d*)\s+(?:C\+)?G\s+([1-9]\d*)\s+", samples, re.M)
-            if m[1] in pids and int(m[2]) <= 100}
+def gamemode_pids():
+    # В GameMode 1.8.2 ListGames возвращает a(io). У gamemodelist видны только
+    # клиенты с libgamemodeauto, поэтому это резерв на случай отказа D-Bus.
+    name = "com.feralinteractive.GameMode"
+    path = "/com/feralinteractive/GameMode"
+    try:
+        reply = json.loads(host.run("busctl", "--user", "--auto-start=no", "--json=short",
+                                    "call", name, path, name, "ListGames"))
+        if isinstance(reply, dict) and reply.get("type") == "a(io)":
+            rows, = reply["data"]
+            if isinstance(rows, list) and all(type(pid) is int and pid > 0 and obj == f"{path}/Games/{pid}"
+                                              for pid, obj in rows):
+                return {pid for pid, _ in rows}
+    except (host.Unavailable, OSError, subprocess.TimeoutExpired, ValueError, TypeError, KeyError):
+        pass
+    clients = host.run("gamemodelist")
+    return {int(m[1]) for m in re.finditer(r"^[ \t]*([1-9]\d*)[ \t]+\d+[ \t]+", clients, re.M)}
+
+
+def game_clients():
+    # Сравниваем inode каталога процесса до и после pmon на случай повтора PID.
+    clients = {}
+    for pid in gamemode_pids():
+        try:
+            info = (Path("/proc") / str(pid)).stat()
+            if info.st_uid == os.getuid():
+                clients[pid] = info.st_ino
+        except OSError:
+            continue
+    return clients
+
+
+def has_mangohud(pid):
+    try:
+        with (Path("/proc") / str(pid) / "maps").open(errors="replace") as stream:
+            return os.fstat(stream.fileno()).st_uid == os.getuid() and any(
+                re.search(r"/libMangoHud(?:_opengl)?\.so$", line) for line in stream)
+    except OSError:
+        return False
+
+
+def graphics_clients(samples):
+    # pmon -s u: gpu pid type sm ... Строка с SM «-» или 0 подтверждает
+    # графический контекст, но не подтверждает нагрузку на GPU.
+    contexts, busy = set(), set()
+    for line in samples.splitlines():
+        row = re.match(r"^\s*\d+\s+([1-9]\d*)\s+(?:M\+)?(?:C\+)?G\s+(-|\d{1,3})(?:\s|$)", line)
+        if row and (row[2] == "-" or int(row[2]) <= 100):
+            contexts.add(int(row[1]))
+            if row[2] != "-" and int(row[2]) > 0:
+                busy.add(int(row[1]))
+    return contexts, busy
 
 
 def observe_game(checks):
     # Имена, PID и содержимое maps не сохраняются. Загруженная библиотека
     # не доказывает, что пользователь видит оверлей.
-    checks["nvidia"] = {"status": "SKIP", "reason": "no-matching-gpu-sample"}
+    checks["nvidia-context"] = {"status": "SKIP", "reason": "no-gamemode-client"}
+    checks["nvidia"] = {"status": "SKIP", "reason": "no-positive-sm"}
     checks["mangohud-library"] = {"status": "SKIP", "reason": "not-observed"}
     end = time.monotonic() + 90
-    while time.monotonic() < end and gamemode():
+    while time.monotonic() < end:
         try:
-            clients = host.run("gamemodelist")
-            samples = host.run("nvidia-smi", "pmon", "-s", "u", "-c", "2")
-            for pid in graphics_clients(clients, samples):
-                maps = Path("/proc") / pid / "maps"
-                try:
-                    if maps.stat().st_uid != os.getuid():
-                        continue
+            if not gamemode():
+                break
+            clients = game_clients()
+            hud = {pid for pid in clients if has_mangohud(pid)}
+            if hud:
+                checks["mangohud-library"] = {"status": "PASS"}
+            if clients:
+                context = checks["nvidia-context"]
+                if context.get("reason") == "no-gamemode-client":
+                    context["reason"] = "pmon-unavailable"
+                samples = host.run("nvidia-smi", "pmon", "-s", "u", "-c", "2")
+                contexts, busy = graphics_clients(samples)
+                stable = {pid for pid, inode in game_clients().items() if clients.get(pid) == inode}
+                if contexts & stable:
+                    checks["nvidia-context"] = {"status": "PASS"}
+                elif context["status"] == "SKIP":
+                    context["reason"] = "no-matching-gpu-sample"
+                if busy & stable:
                     checks["nvidia"] = {"status": "PASS"}
-                    with maps.open(errors="replace") as stream:
-                        if any(re.search(r"/libMangoHud(?:_opengl)?\.so$", line) for line in stream):
-                            checks["mangohud-library"] = {"status": "PASS"}
-                            return
-                except OSError:
-                    # Лаунчер мог уже завершиться. Проверим остальные процессы.
-                    continue
+                if busy & stable & hud:
+                    return
         except (host.Unavailable, OSError, subprocess.TimeoutExpired):
-            break
+            # Один сбой команды не отменяет следующие замеры и проверку оверлея.
+            pass
         time.sleep(1)
+    if checks["nvidia"]["status"] == checks["mangohud-library"]["status"] == "PASS":
+        checks["same-client"] = {"status": "SKIP", "reason": "joint-sample-missing"}
 
 
 def fim(index):
@@ -434,10 +491,38 @@ def self_test():
         assert mpv.call_count == 2
     with patch.object(host, "run", side_effect=["gamemode is inactive\n", "gamemode is active\n"]):
         assert not gamemode() and gamemode()
-    clients = "  PID PPID USER NI PSR COMMAND\n 123 1 private 0 2 private"
-    samples = "0 123 G 3 1 - private\n0 234 G 12 - private"
-    assert graphics_clients(clients, samples) == {"123"}
-    assert not graphics_clients(clients, "0 123 C 10 -\n0 123 G - -\n0 123 G 0 -\n0 456 G 8 -")
+    games = '{"type":"a(io)","data":[[[123,"/com/feralinteractive/GameMode/Games/123"]]]}'
+    with patch.object(host, "run", side_effect=[games, '{"type":"a(io)","data":[[]]}']) as run:
+        assert gamemode_pids() == {123} and not gamemode_pids()
+        assert run.call_count == 2
+    fallback = "  PID PPID USER NI PSR COMMAND\n 234 1 private 0 2 private"
+    for failure in (host.Unavailable(), "{}", games.replace("Games/123", "Games/234")):
+        with patch.object(host, "run", side_effect=[failure, fallback]) as run:
+            assert gamemode_pids() == {234}
+            run.assert_called_with("gamemodelist")
+    sample = "0 123 G 3 1 - private"
+    assert graphics_clients(sample + "\n0 234 M+C+G 100 -") == ({123, 234}, {123, 234})
+    assert graphics_clients("0 1 C 10 -\n0 2 G - -\n0 3 C+G 0 -\n0 4 G 101 -") == ({2, 3}, set())
+
+    def observe(samples, after=None):
+        clients = {123: 1, 234: 2}
+        checks = {}
+        with patch(__name__ + ".gamemode", return_value=True), \
+                patch(__name__ + ".game_clients", side_effect=[clients, after or clients] * len(samples)), \
+                patch(__name__ + ".has_mangohud", side_effect=lambda pid: pid == 123), \
+                patch.object(host, "run", side_effect=samples), patch.object(time, "sleep"), \
+                patch.object(time, "monotonic", side_effect=[0, *range(len(samples)), 90]):
+            observe_game(checks)
+        assert checks["mangohud-library"]["status"] == "PASS"
+        assert "123" not in json.dumps(checks) and "private" not in json.dumps(checks)
+        return checks
+
+    assert observe([host.Unavailable()])["nvidia-context"]["reason"] == "pmon-unavailable"
+    checks = observe(["0 123 G - -"])
+    assert checks["nvidia-context"]["status"] == "PASS" and checks["nvidia"]["status"] == "SKIP"
+    assert observe([sample], {123: 3})["nvidia"]["status"] == "SKIP"
+    assert observe(["0 234 G 7 -"])["same-client"]["status"] == "SKIP"
+    assert all(item["status"] == "PASS" for item in observe([host.Unavailable(), sample]).values())
     target = {"name": gpu.MODEL, "expires_at": "1970-01-01T00:05:00Z"}
     for active, now, reason in ((True, 5, ""), (True, 285, "expiry-too-close"),
                                 (False, 5, "unloaded-before-gamemode"), (True, 16, "release-timeout")):
