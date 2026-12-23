@@ -17,6 +17,7 @@
     let
       gpu = config.my.host.gpu;
       inference = config.my.ai.inference;
+      ollama = config.services.ollama;
 
       pkg =
         {
@@ -111,11 +112,40 @@
       # В M2 маршрут появляется в ExecStartPost клиента, уже после network-online.
       # Упорядочиваем только фоновый pull при совместном старте. After не тянет
       # клиент за собой и не мешает серверу отвечать локально без сети.
-      systemd.services.ollama-model-loader =
-        lib.mkIf (config.services.ollama.loadModels != [ ] && (config.my.tunnel.mode or null) == "m2")
-          {
-            after = config.my.tunnel.route.restartUnits or [ ];
-          };
+      systemd.services.ollama-model-loader = lib.mkIf (ollama.loadModels != [ ]) {
+        after = lib.optionals ((config.my.tunnel.mode or null) == "m2") (
+          config.my.tunnel.route.restartUnits or [ ]
+        );
+        # AI-INF-6/10. После сна Ollama стартует заново, пока сеть ещё поднимается.
+        # Обновляем изменяемые теги при каждой загрузке ОС. Маркер в /run переживает
+        # остановку службы, но не перезагрузку. При syncModels нужна штатная очистка.
+        serviceConfig = lib.mkIf (!ollama.syncModels) {
+          RuntimeDirectory = "ollama-model-loader";
+          RuntimeDirectoryPreserve = "yes";
+        };
+        script = lib.mkIf (!ollama.syncModels) (
+          lib.mkMerge [
+            (lib.mkBefore ''
+              if [ -s "$RUNTIME_DIRECTORY/pulled" ]; then
+                tags=$(${pkgs.curl}/bin/curl -q -fs --noproxy '*' --max-time 3 \
+                  --retry 4 --retry-connrefused --retry-delay 1 --retry-max-time 8 "http://$OLLAMA_HOST/api/tags") \
+                  || { echo "ollama server not responding: /api/tags" >&2; exit 1; }
+                missing=$(${pkgs.jq}/bin/jq -er --argjson wanted ${lib.escapeShellArg (builtins.toJSON ollama.loadModels)} '
+                  .models | if type != "array" then error("invalid model list") else . end
+                  | map(select((.remote_host // "") == "" and (.remote_model // "") == "") | .name)
+                  | . as $have | ($wanted - $have) | length
+                ' <<< "$tags")
+                if [ "$missing" = 0 ]; then exit 0; fi
+                : > "$RUNTIME_DIRECTORY/pulled"
+              fi
+            '')
+            # Скрипт NixOS использует set -e. При ошибке pull маркера успеха нет.
+            (lib.mkAfter ''
+              echo ok > "$RUNTIME_DIRECTORY/pulled"
+            '')
+          ]
+        );
+      };
 
       # DevicePolicy=closed применяет DeviceAllow до ExecStartPre. Если загрузить
       # nvidia_uvm внутри юнита Ollama, systemd уже пропустил группу char-nvidia-uvm.
