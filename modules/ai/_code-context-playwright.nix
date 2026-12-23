@@ -14,9 +14,27 @@ writeShellApplication {
     export PLAYWRIGHT_MCP_USER_DATA_DIR="$state/profile"
     export PLAYWRIGHT_MCP_ISOLATED=0
 
-    # Playwright ориентируется на DISPLAY, а песочница передаёт только Wayland.
-    sock="''${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/''${WAYLAND_DISPLAY:-wayland-1}"
+    # Клиент MCP может отфильтровать окружение. В песочнице доступен один
+    # сокет (AI-SBX-15). Chromium нужны и его имя, и тип сеанса, иначе он ищет X11.
+    runtime="''${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+    display="''${WAYLAND_DISPLAY:-}"
+    if [ -z "$display" ]; then
+      for sock in "$runtime"/wayland-*; do
+        [ -S "$sock" ] || continue
+        # Вне песочницы возможны несколько сеансов. Не выбирать за пользователя.
+        if [ -n "$display" ]; then
+          display=""
+          break
+        fi
+        display="''${sock##*/}"
+      done
+    fi
+    sock="$display"
+    if [[ "$display" != /* ]]; then
+      sock="$runtime/$display"
+    fi
     if [ -S "$sock" ]; then
+      export XDG_RUNTIME_DIR="$runtime" WAYLAND_DISPLAY="$display" XDG_SESSION_TYPE=wayland
       export PLAYWRIGHT_MCP_HEADLESS=0
     else
       export PLAYWRIGHT_MCP_HEADLESS=1

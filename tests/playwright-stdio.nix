@@ -9,14 +9,13 @@ pkgs.runCommand "playwright-stdio"
     nativeBuildInputs = [
       server
       pkgs.python3
+      pkgs.weston
     ];
   }
   ''
     export HOME="$TMPDIR/home" XDG_STATE_HOME="$TMPDIR/state" XDG_RUNTIME_DIR="$TMPDIR/runtime"
-    mkdir -p "$HOME" "$XDG_RUNTIME_DIR"
-    # Чужие настройки не должны отключить профиль агента или требовать дисплей в CI.
-    export PLAYWRIGHT_MCP_ISOLATED=1 PLAYWRIGHT_MCP_HEADLESS=0
-    timeout 60s python3 -I - <<'PY'
+    mkdir -p -m 700 "$HOME" "$XDG_RUNTIME_DIR"
+    cat > probe.py <<'PY'
     import json
     import os
     from pathlib import Path
@@ -64,5 +63,30 @@ pkgs.runCommand "playwright-stdio"
     assert len(shots) == 1 and shots[0].read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
     assert not (root / ".playwright-mcp").exists()
     PY
+
+    # Без сокета нужен headless, даже если в окружении запрошено окно.
+    unset DISPLAY WAYLAND_DISPLAY XDG_SESSION_TYPE
+    export PLAYWRIGHT_MCP_ISOLATED=1 PLAYWRIGHT_MCP_HEADLESS=0
+    timeout 60s python3 -I probe.py
+
+    # Как в MCP-клиенте с очищенным окружением. Единственный сокет доступен,
+    # но его имя и тип сеанса до обёртки не дошли. У Weston нет Xwayland.
+    WAYLAND_DEBUG=server weston --backend=headless --renderer=pixman --shell=kiosk \
+      --no-config --idle-time=0 --socket=wayland-7 2>weston.log &
+    weston_pid=$!
+    trap 'kill "$weston_pid" 2>/dev/null || true; wait "$weston_pid" || true' EXIT
+    for i in {1..100}; do
+      [ -S "$XDG_RUNTIME_DIR/wayland-7" ] && break
+      kill -0 "$weston_pid" 2>/dev/null || break
+      sleep 0.1
+    done
+    [ -S "$XDG_RUNTIME_DIR/wayland-7" ] || { cat weston.log >&2; exit 1; }
+    export XDG_STATE_HOME="$TMPDIR/window-state" PLAYWRIGHT_MCP_HEADLESS=1
+    timeout 60s python3 -I probe.py
+    # Снимок получился бы и без окна. Проверяем запрос окна у композитора.
+    grep -Eq 'xdg_surface.*\.get_toplevel\(' weston.log || {
+      echo "AI-SBX-15: Chromium не создал окно Wayland" >&2
+      exit 1
+    }
     touch "$out"
   ''
