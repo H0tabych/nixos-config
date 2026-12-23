@@ -1,10 +1,11 @@
-# R9.12. «just check-session» — A7, A10, A13, AI-A4, AI-A5 и локальные признаки M2 (VPN-A9).
-"""Диагностика Ollama, наблюдение за запуском игры или тремя ручными гибернациями."""
+# R9.12. «just check-session» — A5, A7, A10, A13, AI-A4, AI-A5 и локальные признаки M2 (VPN-A9).
+"""Проверка графики и Ollama, наблюдение за игрой или тремя ручными гибернациями."""
 import argparse
 import datetime as dt
 import http.client
 import json
 import os
+import pwd
 import re
 import runpy
 import stat
@@ -25,6 +26,56 @@ NETWORK = ("NetworkManager.service", "systemd-resolved.service", "nftables.servi
 
 def boot():
     return time.clock_gettime(time.CLOCK_BOOTTIME)
+
+
+def renderer(offload):
+    # Сравниваем GL_RENDERER двух запусков в Wayland. Вход — синтетический
+    # ролик без конфигурации, файлов и скриптов пользователя.
+    prefix = ["nvidia-offload"] if offload else []
+    # В devShell PATH может не содержать профиль Home Manager.
+    player = Path("/etc/profiles/per-user") / pwd.getpwuid(os.getuid()).pw_name / "bin/mpv"
+    result = subprocess.run(
+        [*prefix, str(player) if player.exists() else "mpv", "--no-config", "--load-scripts=no", "--no-audio", "--vo=gpu",
+         "--gpu-api=opengl", "--gpu-context=wayland", "--no-msg-color", "--no-input-terminal",
+         "--no-osc", "--msg-level=all=warn,vo/gpu=v,cplayer=info", "--frames=6",
+         "av://lavfi:color=c=gray:s=320x180:r=12:d=1"],
+        env={**os.environ, "LC_ALL": "C"}, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT, text=True, errors="replace", timeout=15,
+    )
+    log = result.stdout
+    if result.returncode or "VO: [gpu]" not in log or "Exiting... (End of file)" not in log:
+        return "FAIL", {"reason": "mpv-playback"}
+    names = set(re.findall(r"^\[vo/gpu/wayland\] GL_RENDERER='([^'\n]+)'$", log, re.M))
+    if len(names) != 1:
+        return "SKIP", {"reason": "ambiguous-renderer"}
+    name = names.pop().lower()
+    if any(key in name for key in ("llvmpipe", "softpipe", "swrast", "software")):
+        vendor = "software"
+    elif "nvidia" in name:
+        vendor = "nvidia"
+    elif "intel" in name:
+        vendor = "intel"
+    else:
+        return "SKIP", {"reason": "unknown-renderer"}
+    return host.verdict(vendor == ("nvidia" if offload else "intel"), renderer=vendor)
+
+
+def graphics(checks):
+    # check-host фиксирует состояние питания до первого обращения к графике.
+    report = host.collect()
+    print(host.save(report), flush=True)
+    for status in ("FAIL", "WARN", "SKIP"):
+        labels = sorted(key for key, item in report.items() if item["status"] == status)
+        if labels:
+            print(status, *labels)
+            if status == "FAIL":
+                checks["check-host"] = {"status": "FAIL", "reason": "see-host-report"}
+    checks["idle"] = report["gpu"]
+    if gpu.models("ps"):
+        raise gpu.Busy("model-already-loaded")
+    checks["models-empty"] = {"status": "PASS"}
+    for label, offload in (("default", False), ("offload", True)):
+        host.probe(checks, label, renderer, offload)
 
 
 def gamemode():
@@ -285,6 +336,8 @@ def collect(mode, path):
                 elif gpu.models("ps"):
                     gpu.gpu_bytes()
                 resume(checks)
+            elif mode == "graphics":
+                graphics(checks)
             elif mode == "diagnose":
                 try:
                     diagnose(checks)
@@ -304,7 +357,7 @@ def collect(mode, path):
             checks["stop"] = {"status": "FAIL", "reason": "io-or-format"}
         save(path, mode, cycles)
         for label, item in checks.items():
-            print(item["status"], label, item.get("reason", ""))
+            print(item["status"], label, item.get("reason", item.get("renderer", "")))
         print(path, flush=True)
         states = {item["status"] for item in checks.values()}
         if states != {"PASS"}:
@@ -314,7 +367,7 @@ def collect(mode, path):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("diagnose", "game", "resume", "self-test"))
+    parser.add_argument("mode", choices=("diagnose", "graphics", "game", "resume", "self-test"))
     mode = parser.parse_args().mode
     if mode == "self-test":
         self_test()
@@ -346,6 +399,39 @@ def self_test():
         else:
             raise AssertionError(reason)
 
+    def playback(name, code=0):
+        log = f"[vo/gpu/wayland] GL_RENDERER='{name}'\nVO: [gpu] 320x180 yuv420p\nExiting... (End of file)\n"
+        return subprocess.CompletedProcess([], code, log)
+
+    with patch.object(subprocess, "run") as mpv:
+        mpv.return_value = playback("Mesa Intel(R) UHD Graphics")
+        assert renderer(False) == ("PASS", {"renderer": "intel"})
+        normal = mpv.call_args.args[0]
+        assert Path(normal[0]).name == "mpv"
+        assert renderer(True)[0] == "FAIL" and mpv.call_args.args[0] == ["nvidia-offload", *normal]
+        mpv.return_value = playback("NVIDIA GeForce GTX 1650/PCIe/SSE2")
+        assert renderer(True) == ("PASS", {"renderer": "nvidia"}) and renderer(False)[0] == "FAIL"
+        mpv.return_value = playback("llvmpipe (LLVM)")
+        assert renderer(False) == ("FAIL", {"renderer": "software"})
+        mpv.return_value = playback("unknown")
+        assert renderer(True)[0] == "SKIP"
+        mpv.return_value = playback("NVIDIA", 2)
+        assert renderer(True)[0] == "FAIL"
+        mpv.return_value = playback("NVIDIA")
+        mpv.return_value.stdout += playback("Intel").stdout
+        assert renderer(True)[0] == "SKIP"
+    report = {"gpu": {"status": "PASS", "runtime": "suspended"}}
+    with patch.object(host, "collect", return_value=report), patch.object(host, "save") as save_host, \
+            patch.object(gpu, "models", return_value=[]), patch("builtins.print"), \
+            patch.object(subprocess, "run", side_effect=[playback("Intel"), playback("NVIDIA")]) as mpv:
+        checks = {}
+        graphics(checks)
+        save_host.assert_called_once_with(report)
+        assert set(checks) == {"idle", "models-empty", "default", "offload"}
+        assert all(item["status"] == "PASS" for item in checks.values())
+        with patch.object(gpu, "models", return_value=[{}]):
+            rejected("model-already-loaded", graphics, {})
+        assert mpv.call_count == 2
     with patch.object(host, "run", side_effect=["gamemode is inactive\n", "gamemode is active\n"]):
         assert not gamemode() and gamemode()
     clients = "  PID PPID USER NI PSR COMMAND\n 123 1 private 0 2 private"
