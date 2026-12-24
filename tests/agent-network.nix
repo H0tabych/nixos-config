@@ -93,6 +93,60 @@ let
       adapters
       ;
   };
+
+  # Один и тот же исходный порт в двух пространствах. Сначала bind у агента,
+  # иначе -U auto может занять его в песочнице ещё до запуска клиента.
+  udpProbe = pkgs.writeText "agent-udp.py" ''
+    import socket
+    import sys
+    import time
+    from pathlib import Path
+
+    endpoint = ("203.0.113.5", 29009)
+    free, busy = 28422, 28423
+
+    def wait_for(name):
+        deadline = time.monotonic() + 30
+        while not Path(name).exists():
+            if time.monotonic() >= deadline:
+                raise TimeoutError(name)
+            time.sleep(0.05)
+
+    def exchange(sock, token):
+        sock.sendto(token, endpoint)
+        data, peer = sock.recvfrom(1024)
+        echo, port = data.rsplit(b":", 1)
+        assert peer == endpoint and echo == token, (peer, data)
+        return int(port)
+
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        if sys.argv[1] == "echo":
+            sock.bind(endpoint)
+            Path("/run/udp-echo.ready").touch()
+            while True:
+                data, peer = sock.recvfrom(1024)
+                assert peer[0] == "198.51.100.1", peer
+                sock.sendto(data + b":" + str(peer[1]).encode(), peer)
+        elif sys.argv[1] == "host":
+            wait_for("udp-client.ready")
+            sock.bind(("0.0.0.0", busy))
+            Path("udp-host.ready").touch()
+            wait_for("udp-client.done")
+        else:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as control:
+                control.bind(("0.0.0.0", free))
+                sock.bind(("0.0.0.0", busy))
+                control.settimeout(3)
+                sock.settimeout(3)
+                Path("udp-client.ready").touch()
+                wait_for("udp-host.ready")
+                assert exchange(control, b"before") == free
+                mapped = exchange(sock, b"conflict")
+                assert 0 < mapped <= 65535 and mapped not in (busy, free), mapped
+                assert exchange(sock, b"repeat") == mapped
+                assert exchange(control, b"after") == free
+                Path("udp-client.done").touch()
+  '';
 in
 pkgs.testers.runNixOSTest {
   name = "agent-network";
@@ -105,6 +159,7 @@ pkgs.testers.runNixOSTest {
       group = "agent";
     };
     services.resolved.enable = true;
+    virtualisation.additionalPaths = [ udpProbe ];
 
     environment.systemPackages = [
       launcher
@@ -301,6 +356,17 @@ pkgs.testers.runNixOSTest {
     assert r["resolv"] == "nameserver 169.254.1.1", f"свой resolv.conf песочницы: {r['resolv']}"
     assert r["proxyenv"] == "", "в M2 переменных прокси нет"
     assert_clean()
+
+    with subtest("AI-A18: занятый порт хоста не лишает агента ответов UDP"):
+        udp = "${pkgs.python3}/bin/python3 ${udpProbe}"
+        project = f"{HOME}/other/free"
+        machine.succeed(f"systemd-run --unit=udp-echo ip netns exec inet {udp} echo")
+        machine.wait_until_succeeds("test -e /run/udp-echo.ready")
+        machine.succeed(f"systemd-run --unit=udp-host --uid=agent --working-directory={project} {udp} host")
+        status, out = launch(f"probe -- --probe {udp} client", project)
+        assert status == 0, out
+        machine.succeed(f"test -e {project}/udp-client.done")
+        assert_clean()
 
     # === offline: шлюз, DNS и сети VPN; остальное, включая адреса хоста, закрыто ======
     out, r = probe_in("probe --offline", f"{HOME}/other/free")

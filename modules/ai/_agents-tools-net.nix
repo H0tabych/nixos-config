@@ -29,10 +29,34 @@
   # Порты служб хоста, закрытые агенту (my.net.sensitiveLoopbackPorts, D21).
   sensitivePorts ? [ ],
 }:
+let
+  # R9.12, AI-SBX-5. В 26.11 при занятом на хосте исходном порте UDP pasta
+  # теряет датаграмму. Правки upstream применяем только к проверенному выпуску.
+  upstreamPatch =
+    rev: hash:
+    pkgs.fetchpatch {
+      name = "passt-${builtins.substring 0 7 rev}.patch";
+      url = "https://passt.top/passt/patch/?id=${rev}";
+      inherit hash;
+    };
+  passt =
+    if pkgs.passt.version == "2026_07_16.090d739" then
+      pkgs.passt.overrideAttrs (old: {
+        patches = (old.patches or [ ]) ++ [
+          # Свободный порт при конфликте, с исключениями для собственных
+          # пробросов и multicast/broadcast (в частности, mDNS).
+          (upstreamPatch "3f594423487c44db8d78748922cfb614b4b77518" "sha256-3LXm+wSZPp3KgZw8GG/LUWAL+E++j9uG3HtrrU9ugK0=")
+          (upstreamPatch "ffb4d5f7f68e455cc300b4285b5bef89f6d87ec0" "sha256-OZqeHW44CYac06k/g/slkdYjKV2C2Z2VKbgqm4fgVtk=")
+          (upstreamPatch "61af98364e8346d24fa7750529da406f43b7c32a" "sha256-622gT3EFjqrGE8N3Dy9/6DpnQ11sFKdgPrO7qFqErZo=")
+        ];
+      })
+    else
+      pkgs.passt;
+in
 pkgs.writeShellApplication {
   name = "agents-net";
   runtimeInputs = [
-    pkgs.passt
+    passt
     pkgs.nftables
     pkgs.iproute2
     pkgs.yq-go
