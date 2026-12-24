@@ -31,12 +31,11 @@
     let
       stateDir = "/run/compositor-devices";
       listFile = "${stateDir}/aq-drm-devices";
+      pending = "${stateDir}.pending";
 
       igpu = "/dev/dri/by-host/igpu";
       dgpu = "/dev/dri/by-host/dgpu";
 
-      # Скрипт принадлежит этой фиче целиком: он читает только sysfs и факт
-      # шины, без значений хоста в тексте — адрес приходит аргументом.
       refresh = pkgs.writeShellApplication {
         name = "compositor-devices-refresh";
         runtimeInputs = [ pkgs.coreutils ];
@@ -44,6 +43,14 @@
           # $1 — PCI-адрес дискретной GPU в формате udev/lspci (0000:01:00.0).
           dgpu_bus=$1
           dgpu_needed=0
+
+          # Объединяем серию событий. Убираем маркер ДО чтения sysfs. Если
+          # во время обхода придёт ещё событие, .path снова увидит маркер
+          # при завершении юнита и запустит следующий проход.
+          if [ -e ${pending} ]; then
+            sleep 0.25
+            rm -f ${pending}
+          fi
 
           # Выходы дискретной GPU: у разъёма card<N>-<имя> родительская карта
           # card<N>, а у неё device → PCI-устройство. Сопоставление идёт по
@@ -65,13 +72,14 @@
 
           mkdir -p ${stateDir}
 
-          # Встроенная GPU всегда первая: первый элемент списка — основной
-          # рендерер, по DESK-5 это встроенная.
+          # Один писатель (oneshot). UWSM при входе видит целый список
+          # с iGPU на первом месте даже во время обновления.
           if [ "$dgpu_needed" = 1 ]; then
-            printf '%s:%s\n' ${igpu} ${dgpu} > ${listFile}
+            printf '%s:%s\n' ${igpu} ${dgpu} > ${listFile}.new
           else
-            printf '%s\n' ${igpu} > ${listFile}
+            printf '%s\n' ${igpu} > ${listFile}.new
           fi
+          mv -fT ${listFile}.new ${listFile}
         '';
       };
     in
@@ -84,6 +92,10 @@
         # композитора уйдёт в fallback дропина.
         wantedBy = [ "multi-user.target" ];
         before = [ "display-manager.service" ];
+        # При непрерывных событиях DRM — до четырёх проходов в секунду
+        # плюс начальный запуск. Сохраняем ограничение на случай зацикливания.
+        startLimitIntervalSec = 1;
+        startLimitBurst = 5;
         serviceConfig = {
           Type = "oneshot";
           # RemainAfterExit здесь был бы ошибкой: юнит остался бы active, и
@@ -93,11 +105,16 @@
         };
       };
 
-      # ACTION=="change" на самой карте — событие подключения/отключения кабеля
-      # (add/remove относятся к появлению самих карт). Разъёмы card<N>-<имя>
-      # своих событий не присылают, поэтому фильтр по KERNEL=="card[0-9]*".
+      # Маркер в /run доступен с ранней загрузки. PathExists подхватит и
+      # события до запуска .path. SYSTEMD_WANTS на каждом change приводил
+      # к start-limit-hit при инициализации внешнего монитора.
+      path = {
+        description = "Обновление списка устройств композитора по событиям DRM";
+        wantedBy = [ "paths.target" ];
+        pathConfig.PathExists = pending;
+      };
       udevRules = ''
-        ACTION=="change", SUBSYSTEM=="drm", KERNEL=="card[0-9]*", TAG+="systemd", ENV{SYSTEMD_WANTS}+="compositor-devices.service"
+        ACTION=="add|change|remove", SUBSYSTEM=="drm", KERNEL=="card[0-9]*", RUN+="${pkgs.coreutils}/bin/touch ${pending}"
       '';
 
       # Fallback — встроенная GPU: если файла нет (юнит не успел или упал),

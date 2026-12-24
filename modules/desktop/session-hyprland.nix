@@ -106,6 +106,9 @@ _: {
       systemd.services = lib.mkIf hybridGraphics {
         compositor-devices = compositorDevices.service;
       };
+      systemd.paths = lib.mkIf hybridGraphics {
+        compositor-devices = compositorDevices.path;
+      };
       services.udev.extraRules = lib.mkIf hybridGraphics compositorDevices.udevRules;
 
       # mkIf — на записи целиком, а не на её .text: запись без text и без source
