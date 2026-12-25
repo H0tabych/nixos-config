@@ -8,13 +8,21 @@ let
     dshPolicy = pkgs.callPackage ../modules/ai/_agents-tools-dsh-policy.nix { };
     webPortBase = 11600;
   };
-in
-pkgs.runCommand "dsh-controlled"
-  {
-    nativeBuildInputs = [ pkgs.nodejs ];
-    PLAYWRIGHT_BROWSERS_PATH = pkgs.playwright-driver.browsers;
-  }
-  ''
+  check = pkgs.writeShellScript "dsh-controlled" ''
+    set -eo pipefail
+    export PATH=${
+      pkgs.lib.makeBinPath [
+        pkgs.nodejs
+        pkgs.coreutils
+        pkgs.bash
+        pkgs.bubblewrap
+      ]
+    }:$PATH
+    export LC_ALL=C LANG=C
+    export PLAYWRIGHT_BROWSERS_PATH=${pkgs.playwright-driver.browsers}
+    test "$(id -u)" != 0
+    TMPDIR=$(mktemp -d)
+    export TMPDIR
     export HOME="$TMPDIR/home" XDG_RUNTIME_DIR="$TMPDIR/runtime" XDG_STATE_HOME="$TMPDIR/state"
     mkdir -m 700 "$HOME" "$XDG_RUNTIME_DIR"
     # Исполнить тот же фрагмент, что и в agent-launcher dsh --controlled.
@@ -28,11 +36,11 @@ pkgs.runCommand "dsh-controlled"
     for arg in "''${extra_env[@]}"; do
       if [[ "$arg" != --env ]]; then export "$arg"; fi
     done
-    # Каждый сервер слушает свободный порт в сетевом пространстве сборки.
+    # У тестовой службы только loopback. У каждого сервера свой свободный порт.
     test "''${extra_bin_args[-2]}" = --port
     extra_bin_args[-1]=0
 
-    timeout 240s node --expose-internals --input-type=module - "$bin" "''${extra_bin_args[@]}" <<'JS'
+    timeout 300s node --expose-internals --input-type=module - "$bin" "''${extra_bin_args[@]}" <<'JS'
     import assert from 'node:assert/strict'
     import { spawn } from 'node:child_process'
     import { once } from 'node:events'
@@ -62,7 +70,7 @@ pkgs.runCommand "dsh-controlled"
       }
       const input = tool === 'write'
         ? { file_path: 'proof', content: tag }
-        : { command: 'printf %s ' + tag + ' > proof', description: 'Write a test marker' }
+        : { command: 'echo START-' + tag + '; printf %s ' + tag + ' > proof', description: 'Write a test marker' }
       if (decision) Object.assign(input, { sandbox_permissions: 'workspace-write', justification: 'Test ' + tag })
       const mock = await startMockLlmServer({
         host: '127.0.0.1', port: 0, sequence: ['tool_call_success', 'success'], repeatLast: true,
@@ -88,7 +96,7 @@ pkgs.runCommand "dsh-controlled"
         })
         page = await browser.newPage({ locale: 'en-US', viewport: { width: 1680, height: 1000 } })
         page.setDefaultTimeout(15000)
-        // В сборке только loopback. Увидев offline, dsh останавливает даже локальный
+        // Увидев offline, dsh останавливает даже локальный
         // канал подтверждений. Сообщаем браузеру состояние обычного сеанса хоста.
         await page.addInitScript(() => {
           Object.defineProperty(navigator, 'onLine', { get: () => true })
@@ -135,18 +143,35 @@ pkgs.runCommand "dsh-controlled"
         }
         stage = 'idle'
         assert.equal(await wait(), 'idle')
-        stage = 'tool result'
+        stage = 'missing tool result'
         const reply = mock.requests.flatMap(r => r.body.messages).flatMap(m => m.content)
           .find(c => c.type === 'tool_result' && c.tool_use_id === 'mock-call-1')
         assert(reply)
         if (decision === 'Allow once') {
+          stage = 'allowed operation failed'
           assert(!reply.is_error)
+          stage = 'allowed write missing or incorrect'
           assert.equal(readFileSync(file, 'utf8'), tag)
         } else {
+          stage = 'unexpected write'
           assert(!existsSync(file))
-          // Bash возвращает результат команды с ненулевым кодом без is_error.
-          if (decision) assert(reply.is_error)
-          else assert(JSON.stringify(reply.content).includes('file access denied under read-only mode'))
+          if (decision) {
+            stage = 'missing rejection'
+            assert(reply.is_error)
+          } else {
+            stage = 'missing tool output'
+            const output = typeof reply.content === 'string' ? reply.content
+              : reply.content.map(c => c.text).join('\n')
+            if (tool === 'bash') {
+              // Сбой запуска песочницы не доказывает, что сработал запрет записи.
+              stage = 'bash did not start'
+              assert(output.split('\n').includes('START-' + tag))
+              stage = 'unexpected bash exit status'
+              assert(output.trimEnd().endsWith('[exit code: 1]'))
+            }
+            stage = 'missing read-only denial'
+            assert(output.includes('file access denied under read-only mode'))
+          }
         }
       } finally {
         await page?.close()
@@ -183,5 +208,28 @@ pkgs.runCommand "dsh-controlled"
     }
     await browser.close()
     JS
-    touch "$out"
-  ''
+  '';
+in
+# Для bubblewrap нужны пространства имён. Их доступность в сборочном
+# окружении зависит от ядра и политики раннера. В госте проверяем dsh как
+# обычный пользователь, с теми же ограничениями для всех сценариев.
+pkgs.testers.runNixOSTest {
+  name = "dsh-controlled";
+  nodes.machine = {
+    users.users.tester.isNormalUser = true;
+    virtualisation = {
+      memorySize = 3072;
+      cores = 2;
+    };
+  };
+  testScript = ''
+    from datetime import timedelta
+
+    machine.wait_for_unit("multi-user.target")
+    print(machine.succeed(
+        "systemd-run --quiet --pipe --wait --property=PrivateNetwork=yes "
+        "--uid=tester --working-directory=/home/tester ${check}",
+        timeout=timedelta(minutes=6),
+    ))
+  '';
+}
