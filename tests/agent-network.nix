@@ -499,11 +499,13 @@ pkgs.testers.runNixOSTest {
     assert "notes.txt" not in out, f"обычные файлы проекта в отчёт не идут: {out}"
     assert "без строки '@AGENTS.md'" in out, f"CLAUDE.md без импорта — замечание (AI-A19): {out}"
     machine.succeed(outside(f"{RT} systemctl --user stop {UNIT}"))
-    # dsh: режим — штатная переменная DSH_PERMISSION_MODE; флаги сочетаются в любом порядке.
+    # dsh: выбор прав поверх сохранённого профиля нужен только в controlled.
     out, r = probe_in("dsh", f"{HOME}/other/free")
     assert r["dsmode"] == "danger-full-access", f"dsh autonomous: граница — песочница лаунчера: {out}"
+    assert "-dsh-controlled.cordis.patch.yml" not in machine.succeed(f"cat {HOME}/other/free/stub-args-dsh")
     out, r = probe_in("dsh --controlled", f"{HOME}/other/free")
-    assert r["dsmode"] == "workspace-write" and r["dskey"] == "dsh-provider-key", out
+    assert r["dsmode"] == "read-only" and r["dskey"] == "dsh-provider-key", out
+    assert "-dsh-controlled.cordis.patch.yml" in machine.succeed(f"cat {HOME}/other/free/stub-args-dsh")
     # dsh ходит к провайдеру напрямую (ADR-051): в offline не запускается, как claude.
     machine.succeed(f"rm -f {HOME}/other/free/stub-started-dsh")
     status, out = launch("dsh --offline --controlled", f"{HOME}/other/free")

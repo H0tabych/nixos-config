@@ -12,18 +12,35 @@
 # читает его снаружи песочницы и отдаёт значением в `DEEPSEEK_API_KEY` (AI-SBX-3). Модель и
 # `reasoningEffort` выбирает владелец в интерфейсе dsh: хост за него не решает.
 #
-# Режимы (AI-AGT-1) — штатная переменная `DSH_PERMISSION_MODE` (ПРОВЕРЕНО
+# Режимы (AI-AGT-1) — `DSH_PERMISSION_MODE` и выбор прав новой сессии (ПРОВЕРЕНО
 # по профилям web и headless в 0.2.2-rc.3):
 #   autonomous → danger-full-access: одобрения не запрашиваются, внутренняя песочница
 #                dsh не нужна — границу даёт песочница лаунчера (AI-SBX-8);
-#   controlled → workspace-write: в G9 правки внутри проекта проходили без запроса
-#                (исключение AI-A12). ПРОВЕРИТЬ на машине после обновления dsh.
+#   controlled → read-only: workspace-write разрешал запись в проект без вопроса.
+#                Для записи инструмент должен запросить расширение прав. Команды
+#                чтения возможны без подтверждения (AI-A12, tests/dsh-controlled.nix).
+#                ПРОВЕРИТЬ на машине в новой сессии после применения поколения.
 {
   lib,
+  writeText,
   deepseekHarness,
   dshPolicy,
   webPortBase,
 }:
+let
+  # Сохранённый defaultPreset приоритетнее DSH_PERMISSION_MODE. В controlled
+  # задаём его для новых сессий через --patch. Cordis заменяет config целиком,
+  # поэтому сохраняем три режима из packages/bundle/base/cordis.patch.yml.
+  controlledPolicy = writeText "dsh-controlled.cordis.patch.yml" ''
+    - id: permission
+      config:
+        defaultPreset: read-only
+        presets:
+          read-only: { sandbox: read-only, approval: ask }
+          workspace-write: { sandbox: workspace-write, approval: ask }
+          danger-full-access: { sandbox: danger-full-access, approval: never }
+  '';
+in
 {
   name = "dsh";
   # Ходит к модели только через облако: в `offline` не запускается (AI-SBX-5). Ключ шлюза —
@@ -45,8 +62,12 @@
     extra_env+=(--env "CODE_CONTEXT_LSP_LOG=$state_dir/mcp-lsp.log")
     # Окно браузера Playwright на Wayland-сессии и GL хоста (AI-SBX-15, AI-SBX-14).
     sandbox_opts+=(--wayland --device dri)
+    # Политика Nix (поиск, телеметрия, менеджер плагинов) — патч из хранилища, на каждый
+    # запуск и при любых флагах пользователя; в профили ничего не пишется.
+    dsh_policy_args=(--patch ${dshPolicy})
     if [ "$agent_mode" = controlled ]; then
-      extra_env+=(--env "DSH_PERMISSION_MODE=workspace-write")
+      extra_env+=(--env "DSH_PERMISSION_MODE=read-only")
+      dsh_policy_args+=(--patch ${controlledPolicy})
     else
       extra_env+=(--env "DSH_PERMISSION_MODE=danger-full-access")
     fi
@@ -68,9 +89,6 @@
       sandbox_opts+=(--pass-env AI_MCP_KEY)
       extra_env+=(--env "AI_MCP_URL=$AI_GATEWAY_URL/mcp")
     fi
-    # Политика Nix (поиск, телеметрия, менеджер плагинов) — патч из хранилища, на каждый
-    # запуск и при любых флагах пользователя; в профили ничего не пишется.
-    dsh_policy_args=(--patch ${dshPolicy})
     # Общий список MCP (AI-CTX-3, плагин `dsh-mcp-client`): локальные серверы — всегда, вход
     # шлюза — только когда заданы адрес и ключ (патч читает их из process.env). Файлы
     # генерирует dotfiles/ai/gen/gen.py; нет файлов — без них.
