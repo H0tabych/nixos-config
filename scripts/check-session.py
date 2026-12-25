@@ -1,5 +1,5 @@
 # R9.12. «just check-session» — A5, A7, A10, A13, AI-A4, AI-A5 и локальные признаки M2 (VPN-A9).
-"""Проверка графики и Ollama, наблюдение за игрой или тремя ручными гибернациями."""
+"""Проверка графики и Ollama, наблюдение за игрой, закрытием крышки или тремя гибернациями."""
 import argparse
 import datetime as dt
 import http.client
@@ -19,7 +19,14 @@ from types import SimpleNamespace
 host = SimpleNamespace(**runpy.run_path(str(Path(__file__).with_name("check-host.py"))))
 gpu = SimpleNamespace(**runpy.run_path(str(Path(__file__).with_name("check-gpu.py"))))
 HIBERNATE = "systemd-hibernate.service"
+COMBINED = "systemd-suspend-then-hibernate.service"
 POST = "inference-post-resume.service"
+LOADER = "ollama-model-loader.service"
+OLLAMA = "ollama.service"
+# sd-messages.h. Идентификатор конца сна общий для успеха и ошибки.
+LID_CLOSED = "b72ea4a2881545a0b50e200e55b9b070"
+SLEEP_START = "6bbd95ee977941e497c48be27c254128"
+SLEEP_STOP = "8811e6df2a8e40f58a94cea26f8ebf14"
 NETWORK = ("NetworkManager.service", "systemd-resolved.service", "nftables.service",
            "tunnel-routes.service", "tunnel-xray.service")
 
@@ -281,19 +288,19 @@ def wait_network(last_awake):
                 if elapsed <= 30:
                     return {"status": "PASS", "ready_by_s": round(elapsed, 3)}
                 break
-        except (host.Unavailable, OSError, subprocess.TimeoutExpired):
+        except (host.Unavailable, OSError, subprocess.TimeoutExpired, ValueError, TypeError, KeyError):
             pass
         time.sleep(0.5)
     raise gpu.ProbeError("m2-not-confirmed-in-30s")
 
 
-def resume(checks):
+def observe_sleep(checks, prompt):
     if not network():
         raise gpu.Busy("m2-baseline")
     armed = time.monotonic()
     delta = boot() - armed
     last = armed
-    print("Переведите ноутбук в гибернацию вручную из другого терминала. Жду до 10 минут.", flush=True)
+    print(prompt, "Жду начала сна до 10 минут.", flush=True)
     while time.monotonic() - armed < 600:
         time.sleep(0.2)
         current = boot()
@@ -310,13 +317,156 @@ def resume(checks):
         checks["m2-local"] = wait_network(last)
     except gpu.ProbeError as error:
         checks["m2-local"] = {"status": "FAIL", "reason": str(error)}
-    for name in (HIBERNATE, POST):
+    return armed, last
+
+
+def wait_units(checks, armed, last, names):
+    for name in names:
         while not finished(name, armed, last):
             if time.monotonic() - last > 90:
                 raise gpu.Busy("unconfirmed-" + name)
             time.sleep(1)
         checks[name] = {"status": "PASS"}
+
+
+def resume(checks):
+    armed, last = observe_sleep(checks, "Переведите ноутбук в гибернацию вручную из другого терминала.")
+    wait_units(checks, armed, last, (HIBERNATE, POST))
     gpu.collect("quick", checks)
+
+
+def sleep_events(armed, unit, *filters):
+    # journalctl с --grep и -n может возвращать события в обратном порядке.
+    # Текст сообщений не запрашиваем, идентификаторы не пишем в отчёт.
+    raw = host.run("journalctl", "--system", "-b", "--no-pager", "-q", "-n", "32", "-o", "json",
+                   "--output-fields=MESSAGE_ID,PRIORITY,_SYSTEMD_INVOCATION_ID",
+                   "_SYSTEMD_UNIT=" + unit, *filters, empty_ok=True)
+    events = []
+    for line in raw.splitlines():
+        event = json.loads(line)
+        stamp = int(event["__MONOTONIC_TIMESTAMP"])
+        if stamp >= armed * 1e6:
+            events.append((stamp, event))
+    return sorted(events, key=lambda pair: pair[0])
+
+
+def lid_cycle(armed, last, expect_hibernate):
+    closed = sleep_events(armed, "systemd-logind.service", "MESSAGE_ID=" + LID_CLOSED)
+    source = "_COMM=systemd-sleep"
+    events = sleep_events(armed, COMBINED, source, "MESSAGE_ID=" + SLEEP_START, "MESSAGE_ID=" + SLEEP_STOP)
+    if not closed or not events or closed[0][0] > events[0][0] or events[-1][0] < last * 1e6:
+        return "SKIP", {"reason": "lid-or-sleep-unconfirmed"}
+    invocation = events[0][1].get("_SYSTEMD_INVOCATION_ID")
+    if not invocation or any(e.get("_SYSTEMD_INVOCATION_ID") != invocation for _, e in events):
+        return "SKIP", {"reason": "ambiguous-sleep-cycle"}
+    # При неудачной гибернации systemd может снова уснуть и завершить
+    # комбинированную службу с кодом 0. Одного Result=success недостаточно.
+    match = "_SYSTEMD_INVOCATION_ID=" + invocation
+    if (any(e.get("MESSAGE_ID") == SLEEP_STOP and int(e["PRIORITY"]) <= 3 for _, e in events)
+            or sleep_events(armed, COMBINED, source, match, "--grep=^Couldn't hibernate, will try to suspend again")):
+        return "FAIL", {"reason": "sleep-operation-failed"}
+    if ([e.get("MESSAGE_ID") for _, e in events] != [SLEEP_START, SLEEP_STOP] * (len(events) // 2)
+            or any(e.get("PRIORITY") != "6" for _, e in events[1::2])):
+        return "SKIP", {"reason": "incomplete-sleep-cycle"}
+    # В systemd 262.2 фактическая операция указана при входе в фазу.
+    # На выходе может быть общее название suspend-then-hibernate.
+    phases = {}
+    for phase in ("suspend", "hibernate"):
+        pattern = f"^Performing sleep operation '{phase}'"
+        for stamp, _ in sleep_events(armed, COMBINED, source, match, "MESSAGE_ID=" + SLEEP_START, "--grep=" + pattern):
+            if stamp in phases:
+                return "SKIP", {"reason": "ambiguous-sleep-cycle"}
+            phases[stamp] = phase
+    steps = [phases.get(stamp) for stamp, _ in events[::2]]
+    if not all(steps) or steps[0] != "suspend":
+        return "SKIP", {"reason": "sleep-phase-unconfirmed"}
+    if "hibernate" in steps[:-1]:
+        return "FAIL", {"reason": "unexpected-sleep-sequence"}
+    hibernated = steps[-1] == "hibernate"
+    return host.verdict(hibernated == expect_hibernate, suspends=steps.count("suspend"),
+                        hibernated=hibernated, expected_hibernate=expect_hibernate)
+
+
+def pull_marker():
+    # Загрузчик заново пишет маркер после pull и сохраняет его при раннем
+    # выходе с локальными тегами. Достаточно stat, содержимое не читаем.
+    try:
+        info = Path("/run/ollama-model-loader/pulled").lstat()
+    except OSError:
+        return None
+    if stat.S_ISREG(info.st_mode) and info.st_size:
+        return info.st_ino, info.st_mtime_ns
+    return None
+
+
+def loader_after(last):
+    # Type=exec: событие успешного старта ещё не означает завершения.
+    fields = ("Id,LoadState,ActiveState,Result,ExecMainCode,ExecMainStatus,NRestarts,"
+              "ExecMainStartTimestampMonotonic,ExecMainExitTimestampMonotonic")
+    while True:
+        units = host.unit_properties("system", fields, (OLLAMA, LOADER))
+        server, job = units[OLLAMA], units[LOADER]
+        api = int(server.get("ExecMainStartTimestampMonotonic", 0))
+        start = int(job.get("ExecMainStartTimestampMonotonic", 0))
+        end = int(job.get("ExecMainExitTimestampMonotonic", 0))
+        if last * 1e6 <= api <= start:
+            if job.get("ActiveState") == "failed" or int(job.get("NRestarts", 0)):
+                return "FAIL", {"reason": "loader-failed-or-retried"}
+            if job.get("ActiveState") == "inactive" and end >= start:
+                ok = (server.get("ActiveState") == "active" and server.get("Result") == "success"
+                      and job.get("Result") == "success"
+                      and job.get("ExecMainCode") == "1" and job.get("ExecMainStatus") == "0"
+                      and job.get("NRestarts") == "0")
+                return host.verdict(ok, elapsed_ms=round((end - start) / 1000, 2))
+        if time.monotonic() - last >= 90:
+            return "SKIP", {"reason": "new-loader-exit-unconfirmed"}
+        time.sleep(1)
+
+
+def lid_snapshot(checks, label):
+    report = host.collect()
+    print(label, host.save(report), flush=True)
+    failed = sum(item["status"] == "FAIL" for item in report.values())
+    required = ("generation", "sleep/setup", "memory", "display", "system/failed", "user/failed",
+                "system/" + OLLAMA, "system/" + LOADER)
+    missing = [key for key in required if report[key]["status"] != "PASS"]
+    checks[label] = {"status": "FAIL" if failed else "SKIP" if missing else "PASS",
+                     "failed": failed, "unconfirmed": missing}
+    return report
+
+
+def lid(checks):
+    choice = input("Enter — сон на минуту, 2 — дождаться гибернации после 30 минут. Выберите режим: ").strip()
+    if choice not in ("", "2"):
+        raise gpu.Busy("invalid-lid-mode")
+    long_cycle = choice == "2"
+    before = lid_snapshot(checks, "before-host")
+    if checks["before-host"]["unconfirmed"]:
+        raise gpu.Busy("see-host-report")
+    if before["display"]["monitors"] != 1:
+        raise gpu.Busy("disconnect-external-monitor")
+    gpu.preflight()
+    marker = pull_marker()
+    prompt = ("Дождитесь перехода в гибернацию, затем включите ноутбук." if long_cycle
+              else "Откройте крышку через минуту.")
+    armed, last = observe_sleep(checks, "Закройте крышку. " + prompt)
+    try:
+        wait_units(checks, armed, last, (COMBINED, "nvidia-resume.service", POST))
+        host.probe(checks, "lid-cycle", lid_cycle, armed, last, long_cycle)
+        host.probe(checks, "model-loader", loader_after, last)
+        after = pull_marker()
+        if checks["model-loader"]["status"] != "PASS":
+            checks["local-models"] = {"status": "SKIP", "reason": "loader-unconfirmed"}
+        elif marker is None or after is None:
+            checks["local-models"] = {"status": "SKIP", "reason": "marker-unavailable"}
+        else:
+            checks["local-models"] = {"status": "PASS" if marker == after else "WARN", "unchanged": marker == after}
+    finally:
+        lid_snapshot(checks, "after-host")
+    try:
+        diagnose(checks)
+    finally:
+        host.probe(checks, "journal-read", gpu_journal)
 
 
 def gpu_journal():
@@ -395,6 +545,8 @@ def collect(mode, path):
                 resume(checks)
             elif mode == "graphics":
                 graphics(checks)
+            elif mode == "lid":
+                lid(checks)
             elif mode == "diagnose":
                 try:
                     diagnose(checks)
@@ -424,7 +576,7 @@ def collect(mode, path):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("diagnose", "graphics", "game", "resume", "self-test"))
+    parser.add_argument("mode", choices=("diagnose", "graphics", "game", "resume", "lid", "self-test"))
     mode = parser.parse_args().mode
     if mode == "self-test":
         self_test()
@@ -445,8 +597,89 @@ def main():
         parser.error("нельзя безопасно записать отчёт в ~/g9-probe/")
 
 
+def lid_self_test():
+    from unittest.mock import patch
+
+    def event(stamp, code, invocation="private", priority=6):
+        return json.dumps({"__MONOTONIC_TIMESTAMP": str(stamp * 1_000_000), "MESSAGE_ID": code,
+                           "_SYSTEMD_INVOCATION_ID": invocation, "PRIORITY": str(priority)})
+
+    close = event(11, LID_CLOSED)
+    slept = event(13, SLEEP_STOP)
+    restored = event(15, SLEEP_STOP)
+    short = event(12, SLEEP_START) + "\n" + slept
+    long = short + "\n" + event(14, SLEEP_START) + "\n" + restored
+
+    def cycle(rows, lid_event=close, suspend=event(12, SLEEP_START), hibernate="", fallback="", expect=False):
+        with patch.object(host, "run", side_effect=[lid_event, rows, fallback, suspend, hibernate]) as journal:
+            result = lid_cycle(10, 11, expect)
+        if journal.call_count == 5:
+            for call, phase in zip(journal.call_args_list[-2:], ("suspend", "hibernate")):
+                assert "MESSAGE_ID=" + SLEEP_START in call.args
+                assert f"--grep=^Performing sleep operation '{phase}'" in call.args
+        assert "private" not in json.dumps(result)
+        return result
+
+    assert cycle(short) == ("PASS", {"suspends": 1, "hibernated": False, "expected_hibernate": False})
+    assert cycle(short, expect=True)[0] == "FAIL"
+    assert cycle(long, hibernate=event(14, SLEEP_START), expect=True) == (
+        "PASS", {"suspends": 1, "hibernated": True, "expected_hibernate": True})
+    assert cycle(long, hibernate=event(12, SLEEP_START))[0] == "SKIP"
+    assert cycle(short, lid_event=event(9, LID_CLOSED))[0] == "SKIP"
+    assert cycle(short, lid_event=event(14, LID_CLOSED))[0] == "SKIP"
+    assert cycle(short, suspend="")[0] == "SKIP"
+    assert cycle(short + "\n" + event(14, SLEEP_START))[0] == "SKIP"
+    assert cycle(long.replace(restored, event(15, SLEEP_STOP, "other")))[0] == "SKIP"
+    assert cycle(long.replace(restored, event(15, SLEEP_STOP, priority=3)))[0] == "FAIL"
+    assert cycle(short, fallback=event(14, ""))[0] == "FAIL"
+    assert cycle(long + "\n" + event(16, SLEEP_START) + "\n" + event(17, SLEEP_STOP),
+                 suspend=event(16, SLEEP_START) + "\n" + event(12, SLEEP_START),
+                 hibernate=event(14, SLEEP_START))[0] == "FAIL"
+
+    server = {"ActiveState": "active", "Result": "success", "ExecMainStartTimestampMonotonic": "12000000"}
+    job = {"ActiveState": "inactive", "ExecMainStartTimestampMonotonic": "13000000",
+           "ExecMainExitTimestampMonotonic": "14000000", "ExecMainCode": "1",
+           "ExecMainStatus": "0", "Result": "success", "NRestarts": "0"}
+    with patch.object(host, "unit_properties") as props, patch.object(time, "monotonic", return_value=200):
+        props.return_value = {OLLAMA: server, LOADER: job}
+        assert loader_after(11)[0] == "PASS" and loader_after(13)[0] == "SKIP"
+        for change, expected in (({"ActiveState": "active"}, "SKIP"), ({"ExecMainStatus": "1"}, "FAIL"),
+                                 ({"NRestarts": "1"}, "FAIL"), ({"ExecMainStartTimestampMonotonic": "0"}, "SKIP")):
+            props.return_value = {OLLAMA: server, LOADER: {**job, **change}}
+            assert loader_after(11)[0] == expected
+
+    report: dict[str, dict] = {key: {"status": "PASS"} for key in (
+        "generation", "sleep/setup", "memory", "system/failed", "user/failed", "system/" + OLLAMA, "system/" + LOADER)}
+    report["display"] = {"status": "PASS", "monitors": 1}
+    with patch.object(host, "collect", return_value=report), patch.object(host, "save") as snapshot, \
+            patch.object(gpu, "preflight"), patch(__name__ + ".pull_marker", return_value=(1, 2)), \
+            patch(__name__ + ".observe_sleep", return_value=(10, 11)) as observe, \
+            patch(__name__ + ".wait_units") as units, patch(__name__ + ".lid_cycle", return_value=cycle(short)), \
+            patch(__name__ + ".loader_after", return_value=("PASS", {})) as loader, \
+            patch(__name__ + ".diagnose") as probe, patch("builtins.input", return_value=""), \
+            patch(__name__ + ".gpu_journal", return_value=("PASS", {})), \
+            patch(__name__ + ".save") as save_session, patch("builtins.print"):
+        assert collect("lid", None) == 0 and snapshot.call_count == 2 and probe.call_count == 1
+        assert save_session.call_args.args[2][0]["local-models"]["unchanged"]
+        units.side_effect = gpu.ProbeError("unit-failed")
+        assert collect("lid", None) == 1 and snapshot.call_count == 4 and probe.call_count == 1
+        report["display"]["monitors"] = 2
+        assert collect("lid", None) == 2 and snapshot.call_count == 5 and observe.call_count == 2
+        report["display"]["monitors"] = 1
+        units.side_effect = None
+        loader.return_value = ("SKIP", {})
+        assert collect("lid", None) == 2
+        assert save_session.call_args.args[2][0]["local-models"]["status"] == "SKIP"
+        report["display"]["status"] = "SKIP"
+        checks = {}
+        lid_snapshot(checks, "after-host")
+        assert checks["after-host"]["status"] == "SKIP"
+
+
 def self_test():
     from unittest.mock import patch
+
+    lid_self_test()
 
     def rejected(reason, fn, *args):
         try:
