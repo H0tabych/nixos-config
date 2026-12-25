@@ -157,8 +157,6 @@ def route():
 
 def expected_ip(label, optional=False):
     # Эталон берётся у владельца независимо от ответа сервиса, без argv и shell history.
-    if optional:
-        print("Если независимого эталона нет, нажмите Enter. Проверю совпадение двух ответов.")
     for _ in range(3):
         raw = getpass.getpass(f"Ожидаемый публичный IPv4 ({label}, скрытый ввод): ").strip()
         if optional and not raw:
@@ -254,7 +252,7 @@ def tcp_rtt(expected):
     return statistics.median(values) if values else None
 
 
-def download(expected, target, size):
+def download(rtt_peer, target, size):
     # После закрытия curl завершается и TCP-сеанс выхода. Берём образец во
     # время передачи. Для дозамера RTT достаточно 1 МБ с ограничением скорости.
     limit = ("--limit-rate", "500000") if size == 1_000_000 else ()
@@ -269,7 +267,7 @@ def download(expected, target, size):
                 if task.done():
                     break
                 try:
-                    rtt = tcp_rtt(expected)
+                    rtt = tcp_rtt(rtt_peer)
                 except (host.Unavailable, OSError, KeyError, subprocess.TimeoutExpired):
                     break
                 if rtt is not None:
@@ -277,12 +275,14 @@ def download(expected, target, size):
         return task.result(), rtt
 
 
-def transfer(expected, target, size):
+def transfer(expected, target, size, rtt_peer=None):
     if exit_matches(expected, target) is not True:
         raise host.Unavailable
     before, counter = xray_counters()
     started = time.monotonic()
-    raw, rtt = download(expected, target, size)
+    # У сервера могут быть разные адреса для входящих и исходящих соединений.
+    # Отдельный адрес служит только фильтром ss, эталон HTTPS не меняется.
+    raw, rtt = download(rtt_peer or expected, target, size)
     elapsed = time.monotonic() - started
     after, current = xray_counters()
     code, received, ttfb, total = raw.split()
@@ -296,11 +296,11 @@ def transfer(expected, target, size):
     return result
 
 
-def performance(expected, target, size=50_000_000):
+def performance(expected, target, size=50_000_000, rtt_peer=None):
     runs = []
     for _ in range(3):
         try:
-            runs.append(transfer(expected, target, size))
+            runs.append(transfer(expected, target, size, rtt_peer))
         except (subprocess.SubprocessError, host.Unavailable, OSError, KeyError, ValueError):
             return "SKIP", {"reason": "incomplete-series", "completed": len(runs), "route": target}
     keys = set.intersection(*(set(run) for run in runs))
@@ -366,14 +366,21 @@ def network(report):
     target = route()
     host.probe(report, "m2-local", lambda: host.verdict(session.network(), route=target))
     print("Маршрут", target, flush=True)
+    print("Если независимого эталона нет, нажмите Enter. Проверю совпадение двух ответов.")
     expected = expected_ip(target, optional=True)
     host.probe(report, "exit", verify_exit, expected, target)
     if expected is None or any(report[k]["status"] != "PASS" for k in ("m2-local", "exit")):
         return
     choice = input("Enter — завершить, 1 — 3 × 50 МБ, 2 — смена маршрута, 3 — отказ клиента, "
                    "4 — RTT в tunnel (3 × 1 МБ): ").strip()
-    if choice == "1":
-        host.probe(report, "performance", performance, expected, target)
+    if choice == "1" or (choice == "4" and target == "tunnel"):
+        peer = None
+        if target == "tunnel":
+            print("Если адрес подключения отличается от выхода и известен, введите его. "
+                  "Enter — искать соединение с адресом выхода.")
+            peer = expected_ip("сервер Xray для RTT", optional=True)
+        name, size = ("performance", 50_000_000) if choice == "1" else ("rtt", 1_000_000)
+        host.probe(report, name, performance, expected, target, size, peer)
     elif choice == "2":
         other = "direct" if target == "tunnel" else "tunnel"
         other_ip = expected_ip(other)
@@ -382,8 +389,6 @@ def network(report):
         host.probe(report, "switch/" + other, switch, other, other_ip)
     elif choice == "3":
         host.probe(report, "fail-fast", fail_fast)
-    elif choice == "4" and target == "tunnel":
-        host.probe(report, "rtt", performance, expected, target, 1_000_000)
     elif choice:
         raise ValueError
 
@@ -498,6 +503,15 @@ def self_test():
         assert generations() == ("PASS", {"active": 3, "previous_distinct": 1})
 
     ip = ipaddress.IPv4Address("192.0.2.1")
+    peer = ipaddress.IPv4Address("192.0.2.2")
+    with patch.object(getpass, "getpass", return_value=""), patch("builtins.print"):
+        assert expected_ip("test", optional=True) is None
+        try:
+            expected_ip("test")
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("Пустой обязательный эталон")
     with patch(__name__ + ".route", return_value="tunnel") as state, \
             patch(__name__ + ".curl", return_value=b"192.0.2.1\n") as fetch:
         assert exit_matches(ip, "tunnel") is True
@@ -515,6 +529,7 @@ def self_test():
     with patch("pwd.getpwnam", return_value=SimpleNamespace(pw_uid=42)), \
             patch.object(host, "run", return_value="0 0 local 192.0.2.1:443 uid:42 rtt:23.1/2.5") as run:
         assert tcp_rtt(ip) == 23.1
+        assert tcp_rtt(peer) is None
         run.return_value = "0 0 local [::ffff:192.0.2.1]:443 uid:42 rtt:22/1"
         assert tcp_rtt(ip) == 22
         run.return_value = "0 0 local 192.0.2.1:443 uid:142 rtt:23.1/2.5"
@@ -565,6 +580,24 @@ def self_test():
         assert data["leaks"]["status"] == "SKIP" and data["generation"] == generation
         assert str(ip) not in path.read_text() and IP_URL not in path.read_text()
         assert stat.S_IMODE(path.stat().st_mode) == 0o600 and stat.S_IMODE(path.parent.stat().st_mode) == 0o700
+        for choice, supplied, size, key in (("4", None, 1_000_000, "rtt"), ("4", peer, 1_000_000, "rtt"),
+                                            ("1", peer, 50_000_000, "performance")):
+            with patch("builtins.input", return_value=choice), \
+                    patch(__name__ + ".expected_ip", side_effect=[ip, supplied]), \
+                    patch(__name__ + ".xray_counters", return_value=("same", 1)), \
+                    patch(__name__ + ".download", return_value=(f"200 {size} 0.1 2".encode(), 28.5)) as sample:
+                # Ответ HTTPS совпадает только с ip. Для ss выбирается отдельный адрес.
+                assert collect("network", path) == 0
+                assert sample.call_count == 3
+                sample.assert_called_with(supplied or ip, "tunnel", size)
+                raw = path.read_text()
+                assert json.loads(raw)["cycles"][0][key]["median"]["rtt_ms"] == 28.5
+                assert str(ip) not in raw and str(peer) not in raw
+        with patch("builtins.input", return_value="1"), patch(__name__ + ".route", return_value="direct"), \
+                patch(__name__ + ".expected_ip", side_effect=[ip]), \
+                patch(__name__ + ".performance", return_value=("PASS", {})) as measure:
+            assert collect("network", path) == 0
+            measure.assert_called_once_with(ip, "direct", 50_000_000, None)
         fetch.reset_mock()
         with patch(__name__ + ".local", return_value={"test": {"status": "PASS"}}):
             assert collect("live", report_path()) == 0
