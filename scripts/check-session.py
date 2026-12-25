@@ -280,18 +280,34 @@ def network():
     return uplink and active and host.routes()[0] == "PASS" and host.dns()[0] == "PASS"
 
 
-def wait_network(last_awake):
-    while time.monotonic() - last_awake <= 30:
-        try:
-            if network():
-                elapsed = time.monotonic() - last_awake
-                if elapsed <= 30:
-                    return {"status": "PASS", "ready_by_s": round(elapsed, 3)}
-                break
-        except (host.Unavailable, OSError, subprocess.TimeoutExpired, ValueError, TypeError, KeyError):
-            pass
+def network_sample():
+    start = time.monotonic()
+    try:
+        ready = network()
+    except (host.Unavailable, OSError, subprocess.TimeoutExpired, ValueError, TypeError, KeyError):
+        ready = None
+    return start, time.monotonic(), ready
+
+
+def wait_network(since, first=None):
+    # При задержке journald проба могла начаться раньше отметки возврата.
+    # В таком случае все признаки проверяем заново.
+    start, end, ready = first if first is not None and first[0] >= since else network_sample()
+    deadline = since + 30
+    metrics = {"first_probe_s": round(start - since, 3), "attempts": 1}
+    if start < since or start > deadline:
+        return {"status": "SKIP", "reason": "probe-outside-window", **metrics}
+    while True:
+        if ready and end <= deadline:
+            return {"status": "PASS", "ready_by_s": round(end - since, 3), **metrics}
+        if end >= deadline or time.monotonic() >= deadline:
+            break
         time.sleep(0.5)
-    raise gpu.ProbeError("m2-not-confirmed-in-30s")
+        if time.monotonic() >= deadline:
+            break
+        start, end, ready = network_sample()
+        metrics["attempts"] += 1
+    return {"status": "FAIL", "reason": "m2-not-confirmed-in-30s", **metrics}
 
 
 def observe_sleep(checks, prompt):
@@ -311,19 +327,15 @@ def observe_sleep(checks, prompt):
         last = now
     else:
         raise gpu.Busy("sleep-not-observed")
-    # Отсчёт от последней точки до сна консервативен при заморозке user.slice.
     checks["sleep-gap"] = {"status": "PASS", "gap_s": round(gap, 2)}
-    try:
-        checks["m2-local"] = wait_network(last)
-    except gpu.ProbeError as error:
-        checks["m2-local"] = {"status": "FAIL", "reason": str(error)}
     return armed, last
 
 
-def wait_units(checks, armed, last, names):
+def wait_units(checks, armed, last, names, *, timeout_from=None):
+    deadline = (last if timeout_from is None else timeout_from) + 90
     for name in names:
         while not finished(name, armed, last):
-            if time.monotonic() - last > 90:
+            if time.monotonic() > deadline:
                 raise gpu.Busy("unconfirmed-" + name)
             time.sleep(1)
         checks[name] = {"status": "PASS"}
@@ -331,6 +343,8 @@ def wait_units(checks, armed, last, names):
 
 def resume(checks):
     armed, last = observe_sleep(checks, "Переведите ноутбук в гибернацию вручную из другого терминала.")
+    # Для прямой гибернации сохраняем верхнюю границу от последней точки до сна.
+    checks["m2-local"] = wait_network(last)
     wait_units(checks, armed, last, (HIBERNATE, POST))
     gpu.collect("quick", checks)
 
@@ -383,7 +397,7 @@ def lid_cycle(armed, last, expect_hibernate):
     if "hibernate" in steps[:-1]:
         return "FAIL", {"reason": "unexpected-sleep-sequence"}
     hibernated = steps[-1] == "hibernate"
-    return host.verdict(hibernated == expect_hibernate, suspends=steps.count("suspend"),
+    return host.verdict(hibernated == expect_hibernate, resume_us=events[-1][0], suspends=steps.count("suspend"),
                         hibernated=hibernated, expected_hibernate=expect_hibernate)
 
 
@@ -452,9 +466,19 @@ def lid(checks):
               else "Откройте крышку через минуту.")
     armed, last = observe_sleep(checks, "Закройте крышку. " + prompt)
     try:
-        wait_units(checks, armed, last, (COMBINED, "nvidia-resume.service", POST))
+        # Снимаем первую пробу до чтения журнала. Пока user.slice заморожен,
+        # промежуточный выход из сна и запись образа могут занять больше 30 с.
+        first = network_sample()
+        wait_units(checks, armed, last, (COMBINED,), timeout_from=first[0])
         host.probe(checks, "lid-cycle", lid_cycle, armed, last, long_cycle)
-        host.probe(checks, "model-loader", loader_after, last)
+        cycle = checks["lid-cycle"]
+        resumed = cycle["resume_us"] / 1e6 if "resume_us" in cycle else last
+        if cycle["status"] == "PASS":
+            checks["m2-local"] = wait_network(resumed, first)
+        else:
+            checks["m2-local"] = {"status": "SKIP", "reason": "lid-cycle-unconfirmed"}
+        wait_units(checks, armed, resumed, ("nvidia-resume.service", POST))
+        host.probe(checks, "model-loader", loader_after, resumed)
         if checks["model-loader"]["status"] != "PASS":
             checks["local-models"] = {"status": "SKIP", "reason": "loader-unconfirmed"}
         else:
@@ -619,10 +643,11 @@ def lid_self_test():
         assert "private" not in json.dumps(result)
         return result
 
-    assert cycle(short) == ("PASS", {"suspends": 1, "hibernated": False, "expected_hibernate": False})
+    assert cycle(short) == ("PASS", {"resume_us": 13000000, "suspends": 1, "hibernated": False,
+                                     "expected_hibernate": False})
     assert cycle(short, expect=True)[0] == "FAIL"
     assert cycle(long, hibernate=event(14, SLEEP_START), expect=True) == (
-        "PASS", {"suspends": 1, "hibernated": True, "expected_hibernate": True})
+        "PASS", {"resume_us": 15000000, "suspends": 1, "hibernated": True, "expected_hibernate": True})
     assert cycle(long, hibernate=event(12, SLEEP_START))[0] == "SKIP"
     assert cycle(short, lid_event=event(9, LID_CLOSED))[0] == "SKIP"
     assert cycle(short, lid_event=event(14, LID_CLOSED))[0] == "SKIP"
@@ -655,18 +680,23 @@ def lid_self_test():
             assert loader_requests(13000000, 14000000)[0] == expected
             assert all("_SYSTEMD_UNIT=ollama.service" in call.args for call in query.call_args_list)
 
+    delayed = cycle(long.replace(restored, event(47, SLEEP_STOP)), hibernate=event(14, SLEEP_START), expect=True)
+    incomplete = cycle(long.replace(restored, ""), hibernate=event(14, SLEEP_START), expect=True)
     report: dict[str, dict] = {key: {"status": "PASS"} for key in (
         "generation", "sleep/setup", "memory", "system/failed", "user/failed", "system/" + OLLAMA, "system/" + LOADER)}
     report["display"] = {"status": "PASS", "monitors": 1}
     with patch.object(host, "collect", return_value=report), patch.object(host, "save") as snapshot, \
             patch.object(gpu, "preflight"), patch(__name__ + ".loader_requests", return_value=("PASS", {})) as api, \
             patch(__name__ + ".observe_sleep", return_value=(10, 11)) as observe, \
-            patch(__name__ + ".wait_units") as units, patch(__name__ + ".lid_cycle", return_value=cycle(short)), \
+            patch(__name__ + ".network_sample", return_value=(14, 14.1, True)) as sample, \
+            patch(__name__ + ".wait_units") as units, patch(__name__ + ".lid_cycle", return_value=cycle(short)) as phases, \
             patch(__name__ + ".loader_after", return_value=("PASS", {"start_us": 13, "end_us": 14})) as loader, \
-            patch(__name__ + ".diagnose") as probe, patch("builtins.input", return_value=""), \
+            patch(__name__ + ".diagnose") as probe, patch("builtins.input", return_value="") as choice, \
             patch(__name__ + ".gpu_journal", return_value=("PASS", {})), \
             patch(__name__ + ".save") as save_session, patch("builtins.print"):
         assert collect("lid", None) == 0 and snapshot.call_count == 2 and probe.call_count == 1
+        assert save_session.call_args.args[2][0]["m2-local"]["ready_by_s"] == 1.1
+        loader.assert_called_once_with(13)
         api.assert_called_once_with(13, 14)
         units.side_effect = gpu.ProbeError("unit-failed")
         assert collect("lid", None) == 1 and snapshot.call_count == 4 and probe.call_count == 1
@@ -678,6 +708,21 @@ def lid_self_test():
         assert collect("lid", None) == 2
         assert save_session.call_args.args[2][0]["local-models"]["status"] == "SKIP"
         api.assert_called_once()
+        # Подготовка гибернации заняла свыше 30 с. Первую пробу сохраняем,
+        # даже если журнал был прочитан уже после истечения срока.
+        choice.return_value = "2"
+        phases.return_value = delayed
+        sample.return_value = (49, 50, True)
+        loader.return_value = ("PASS", {"start_us": 51000000, "end_us": 52000000})
+        with patch.object(time, "monotonic", return_value=80):
+            assert collect("lid", None) == 0
+        assert save_session.call_args.args[2][0]["m2-local"] == {
+            "status": "PASS", "first_probe_s": 2, "ready_by_s": 3, "attempts": 1}
+        assert units.call_args.args[2] == 47
+        loader.assert_called_with(47)
+        phases.return_value = incomplete
+        assert collect("lid", None) == 2
+        assert save_session.call_args.args[2][0]["m2-local"]["reason"] == "lid-cycle-unconfirmed"
         report["display"]["status"] = "SKIP"
         checks = {}
         lid_snapshot(checks, "after-host")
@@ -801,7 +846,16 @@ def self_test():
     with patch(__name__ + ".network", return_value=True), \
             patch.object(time, "monotonic", side_effect=[10, 40, 10, 40.001]):
         assert wait_network(10)["ready_by_s"] == 30
-        rejected("m2-not-confirmed-in-30s", wait_network, 10)
+        assert wait_network(10)["status"] == "FAIL"
+    with patch(__name__ + ".network_sample", return_value=(12, 14, True)) as retry:
+        assert wait_network(10, (9, 11, True))["ready_by_s"] == 4
+        retry.assert_called_once()
+    assert wait_network(10, (41, 42, True))["status"] == "SKIP"
+    with patch(__name__ + ".network", side_effect=[host.Unavailable(), True]), \
+            patch.object(time, "sleep"), patch.object(time, "monotonic", side_effect=[11, 12, 12, 13, 13, 14]):
+        assert wait_network(10) == {"status": "PASS", "first_probe_s": 1, "ready_by_s": 4, "attempts": 2}
+    with patch.object(time, "monotonic", return_value=41):
+        assert wait_network(10, (11, 12, False))["reason"] == "m2-not-confirmed-in-30s"
     with patch(__name__ + ".resume") as cycle, patch.object(gpu, "preflight"), \
             patch.object(gpu, "models", return_value=[target]), patch.object(gpu, "gpu_bytes"), \
             patch(__name__ + ".save") as write, patch("builtins.print"):
