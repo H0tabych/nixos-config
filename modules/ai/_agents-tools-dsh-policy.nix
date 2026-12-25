@@ -37,7 +37,8 @@
 #   Расширения протокола, которые нужны (режим рассуждения `thinking`, `output_config`,
 #   `tools`), НЕ трогаем: они идут провайдеру как есть, без посредника (AI-A17).
 { pkgs }:
-pkgs.writeText "dsh-policy.cordis.patch.yml" ''
+pkgs.runCommand "dsh-policy.cordis.patch.yml" { } ''
+  cat > "$out" <<'YAML'
   # Политика agent-launcher (R9.18) — файл из хранилища, правки только в Nix.
   - id: session-telemetry-otel
     config:
@@ -56,4 +57,34 @@ pkgs.writeText "dsh-policy.cordis.patch.yml" ''
     disabled: true
   - id: entry-customization
     disabled: true
+  YAML
+
+  # R9.12. В web стандартный и Cordis-пресеты монтируют собственные инструменты
+  # при session/create. Патч верхнего уровня их не затрагивает. Без pluginManager
+  # загрузка такого пресета останавливается. У ptc оба инструмента уже выключены,
+  # у minimal их нет. В headless действуют только записи верхнего уровня.
+  #
+  # Cordis заменяет config целиком. Берём обе записи из той же версии dsh,
+  # сохраняя !!js штатной схемой. Файлы профиля владельца не меняются.
+  cd ${pkgs.deepseek-harness}/libexec/dsh
+  ${pkgs.nodejs}/bin/node --expose-internals --input-type=module >> "$out" <<'JS'
+  import assert from 'node:assert/strict'
+  import { readFileSync } from 'node:fs'
+  import { load, dump } from 'js-yaml'
+  import { entryListSchema as schema } from '@deepseek-ai/cordis-plugin-include'
+
+  const presets = ['standard', 'cordis'].map(id => {
+    const file = 'packages/bundle/web-app/presets/' + id + '.patch.yml'
+    const [{ insert: [row] }] = load(readFileSync(file, 'utf8'), { schema })
+    assert.equal(row.id, 'preset-' + id)
+    for (const kind of ['manager', 'market']) {
+      const tool = row.config.plugins.find(item => item.id === 'tool-plugin-' + kind)
+      assert.equal(tool?.name, '@deepseek-ai/dsh-plugin-' + kind + '/tools')
+      tool.disabled = true
+    }
+    return { id: row.id, config: row.config }
+  })
+  // Вложенные инструменты — по одной записи в строке, отдельно от патчей верхнего уровня.
+  process.stdout.write(dump(presets, { schema, noRefs: true, flowLevel: 4, lineWidth: -1 }))
+  JS
 ''
