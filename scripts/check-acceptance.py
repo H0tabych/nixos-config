@@ -2,6 +2,7 @@
 """Система по умолчанию. Внешние запросы только в network, resume и lid."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+import datetime as dt
 import errno
 import getpass
 import ipaddress
@@ -81,9 +82,50 @@ def gvfs():
     return host.verdict(active and mounted and accessible, active=active, mounted=mounted, accessible=accessible)
 
 
+def snapshot_pairs():
+    # Метаданные доступны и до первого запуска таймера после перезагрузки.
+    # Совпадение меток не доказывает успешное завершение конкретного задания.
+    path = "/.snapshots"
+    if host.run("findmnt", "-rn", "-M", path, "-o", "FSTYPE,FSROOT").split() != ["btrfs", "/snapshots"]:
+        raise host.Unavailable
+    labels = {"home": set(), "rootfs": set()}
+    with os.scandir(path) as entries:
+        for entry in entries:
+            match = re.fullmatch(r"(home|rootfs)\.([0-9]{8}T[0-9]{4})(?:_([0-9]+))?", entry.name)
+            if match and entry.is_dir(follow_symlinks=False) and entry.stat(follow_symlinks=False).st_ino == 256:
+                stamp = dt.datetime.strptime(match[2], "%Y%m%dT%H%M").timestamp()
+                labels[match[1]].add((stamp, int(match[3] or 0)))
+    pairs = labels["home"] & labels["rootfs"]
+    if not pairs:
+        return "FAIL", {"reason": "no-snapshot-pair"}
+    latest = max(pairs)
+    age = int((time.time() - latest[0]) // 60)
+    aligned = latest == max(labels["home"]) == max(labels["rootfs"])
+    return ("PASS" if aligned and age >= 0 else "WARN"), {
+        "pairs": len(pairs), "latest_aligned": aligned, "pair_age_minutes": age}
+
+
+def generations():
+    # Проверка сохранённого пути не заменяет пробную загрузку через systemd-boot.
+    profiles = Path("/nix/var/nix/profiles")
+    current = Path("/run/current-system").resolve(strict=True)
+    available = {}
+    for link in profiles.iterdir():
+        match = re.fullmatch(r"system-([0-9]+)-link", link.name)
+        if match and link.is_symlink() and os.access(link / "bin/switch-to-configuration", os.X_OK):
+            available[int(match[1])] = link.resolve(strict=True)
+    active = max((n for n, path in available.items() if path == current), default=None)
+    if active is None:
+        return "SKIP", {"reason": "active-profile-unconfirmed"}
+    previous = max((n for n, path in available.items() if n < active and path != current), default=None)
+    return ("PASS" if previous is not None else "WARN"), {"active": active, "previous_distinct": previous}
+
+
 def local():
     report = host.collect()
     host.probe(report, "gvfs", gvfs)
+    host.probe(report, "snapshot-pairs", snapshot_pairs)
+    host.probe(report, "profiles", generations)
     # Отсутствие доступа к системному журналу не означает отсутствие падений.
     boot_id = Path("/proc/sys/kernel/random/boot_id").read_text().strip().replace("-", "")
     if "errors" in report["system/journal"] and "errors" in report["user/journal"]:
@@ -436,6 +478,24 @@ def self_test():
             assert gvfs()[0] == "FAIL"
             run.side_effect = ["fuse.gvfsd-fuse", "directory"]
             assert gvfs()[0] == "PASS"
+
+    def snapshot(name, inode=256):
+        return SimpleNamespace(name=name, is_dir=lambda **kw: True,
+                               stat=lambda **kw: SimpleNamespace(st_ino=inode))
+
+    with patch.object(host, "run", return_value="btrfs /snapshots"), patch.object(os, "scandir") as scan, \
+            patch.object(time, "time", return_value=dt.datetime(2026, 1, 1, 2).timestamp()):
+        entries = [snapshot("home.20260101T0100"), snapshot("rootfs.20260101T0100", 1)]
+        scan.return_value.__enter__.return_value = entries
+        assert snapshot_pairs()[0] == "FAIL"
+        entries.append(snapshot("rootfs.20260101T0100"))
+        assert snapshot_pairs() == ("PASS", {"pairs": 1, "latest_aligned": True, "pair_age_minutes": 60})
+        entries.append(snapshot("home.20260101T0100_1"))
+        assert snapshot_pairs()[0] == "WARN"
+    with patch.object(Path, "iterdir", return_value=[Path(f"system-{n}-link") for n in (1, 2, 3)]), \
+            patch.object(Path, "is_symlink", return_value=True), patch.object(os, "access", return_value=True), \
+            patch.object(Path, "resolve", side_effect=["current", "old", "current", "current"]):
+        assert generations() == ("PASS", {"active": 3, "previous_distinct": 1})
 
     ip = ipaddress.IPv4Address("192.0.2.1")
     with patch(__name__ + ".route", return_value="tunnel") as state, \
