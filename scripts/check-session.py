@@ -335,7 +335,7 @@ def resume(checks):
     gpu.collect("quick", checks)
 
 
-def sleep_events(armed, unit, *filters):
+def journal_events(armed, unit, *filters):
     # journalctl с --grep и -n может возвращать события в обратном порядке.
     # Текст сообщений не запрашиваем, идентификаторы не пишем в отчёт.
     raw = host.run("journalctl", "--system", "-b", "--no-pager", "-q", "-n", "32", "-o", "json",
@@ -351,9 +351,9 @@ def sleep_events(armed, unit, *filters):
 
 
 def lid_cycle(armed, last, expect_hibernate):
-    closed = sleep_events(armed, "systemd-logind.service", "MESSAGE_ID=" + LID_CLOSED)
+    closed = journal_events(armed, "systemd-logind.service", "MESSAGE_ID=" + LID_CLOSED)
     source = "_COMM=systemd-sleep"
-    events = sleep_events(armed, COMBINED, source, "MESSAGE_ID=" + SLEEP_START, "MESSAGE_ID=" + SLEEP_STOP)
+    events = journal_events(armed, COMBINED, source, "MESSAGE_ID=" + SLEEP_START, "MESSAGE_ID=" + SLEEP_STOP)
     if not closed or not events or closed[0][0] > events[0][0] or events[-1][0] < last * 1e6:
         return "SKIP", {"reason": "lid-or-sleep-unconfirmed"}
     invocation = events[0][1].get("_SYSTEMD_INVOCATION_ID")
@@ -363,7 +363,7 @@ def lid_cycle(armed, last, expect_hibernate):
     # комбинированную службу с кодом 0. Одного Result=success недостаточно.
     match = "_SYSTEMD_INVOCATION_ID=" + invocation
     if (any(e.get("MESSAGE_ID") == SLEEP_STOP and int(e["PRIORITY"]) <= 3 for _, e in events)
-            or sleep_events(armed, COMBINED, source, match, "--grep=^Couldn't hibernate, will try to suspend again")):
+            or journal_events(armed, COMBINED, source, match, "--grep=^Couldn't hibernate, will try to suspend again")):
         return "FAIL", {"reason": "sleep-operation-failed"}
     if ([e.get("MESSAGE_ID") for _, e in events] != [SLEEP_START, SLEEP_STOP] * (len(events) // 2)
             or any(e.get("PRIORITY") != "6" for _, e in events[1::2])):
@@ -373,7 +373,7 @@ def lid_cycle(armed, last, expect_hibernate):
     phases = {}
     for phase in ("suspend", "hibernate"):
         pattern = f"^Performing sleep operation '{phase}'"
-        for stamp, _ in sleep_events(armed, COMBINED, source, match, "MESSAGE_ID=" + SLEEP_START, "--grep=" + pattern):
+        for stamp, _ in journal_events(armed, COMBINED, source, match, "MESSAGE_ID=" + SLEEP_START, "--grep=" + pattern):
             if stamp in phases:
                 return "SKIP", {"reason": "ambiguous-sleep-cycle"}
             phases[stamp] = phase
@@ -387,16 +387,18 @@ def lid_cycle(armed, last, expect_hibernate):
                         hibernated=hibernated, expected_hibernate=expect_hibernate)
 
 
-def pull_marker():
-    # Загрузчик заново пишет маркер после pull и сохраняет его при раннем
-    # выходе с локальными тегами. Достаточно stat, содержимое не читаем.
-    try:
-        info = Path("/run/ollama-model-loader/pulled").lstat()
-    except OSError:
-        return None
-    if stat.S_ISREG(info.st_mode) and info.st_size:
-        return info.st_ino, info.st_mtime_ns
-    return None
+def loader_requests(start_us, end_us):
+    # DynamicUser + RuntimeDirectoryPreserve скрывают маркер в /run/private.
+    # Ищем проверку тегов внутри нового запуска. Поздний GET от самой пробы
+    # инференса не учитываем. POST учитываем и при задержке записи в журнал.
+    tags = journal_events(start_us / 1e6, OLLAMA, r'--grep=\|\s+200\s+\|.*\|\s+GET\s+"/api/tags"')
+    pulls = journal_events(start_us / 1e6, OLLAMA, r'--grep=\|\s+POST\s+"/api/pull"')
+    checked = any(stamp <= end_us for stamp, _ in tags)
+    if pulls:
+        return "WARN", {"reason": "pull-observed", "tags": checked}
+    if not checked:
+        return "SKIP", {"reason": "tag-check-unconfirmed"}
+    return "PASS", {"tags": True, "pull": False}
 
 
 def loader_after(last):
@@ -417,7 +419,7 @@ def loader_after(last):
                       and job.get("Result") == "success"
                       and job.get("ExecMainCode") == "1" and job.get("ExecMainStatus") == "0"
                       and job.get("NRestarts") == "0")
-                return host.verdict(ok, elapsed_ms=round((end - start) / 1000, 2))
+                return host.verdict(ok, start_us=start, end_us=end, elapsed_ms=round((end - start) / 1000, 2))
         if time.monotonic() - last >= 90:
             return "SKIP", {"reason": "new-loader-exit-unconfirmed"}
         time.sleep(1)
@@ -446,7 +448,6 @@ def lid(checks):
     if before["display"]["monitors"] != 1:
         raise gpu.Busy("disconnect-external-monitor")
     gpu.preflight()
-    marker = pull_marker()
     prompt = ("Дождитесь перехода в гибернацию, затем включите ноутбук." if long_cycle
               else "Откройте крышку через минуту.")
     armed, last = observe_sleep(checks, "Закройте крышку. " + prompt)
@@ -454,13 +455,11 @@ def lid(checks):
         wait_units(checks, armed, last, (COMBINED, "nvidia-resume.service", POST))
         host.probe(checks, "lid-cycle", lid_cycle, armed, last, long_cycle)
         host.probe(checks, "model-loader", loader_after, last)
-        after = pull_marker()
         if checks["model-loader"]["status"] != "PASS":
             checks["local-models"] = {"status": "SKIP", "reason": "loader-unconfirmed"}
-        elif marker is None or after is None:
-            checks["local-models"] = {"status": "SKIP", "reason": "marker-unavailable"}
         else:
-            checks["local-models"] = {"status": "PASS" if marker == after else "WARN", "unchanged": marker == after}
+            loader = checks["model-loader"]
+            host.probe(checks, "local-models", loader_requests, loader["start_us"], loader["end_us"])
     finally:
         lid_snapshot(checks, "after-host")
     try:
@@ -648,19 +647,27 @@ def lid_self_test():
             props.return_value = {OLLAMA: server, LOADER: {**job, **change}}
             assert loader_after(11)[0] == expected
 
+    # Старые обращения к реестру не мешают, а поздняя проверка тегов
+    # от самой диагностики не подтверждает работу загрузчика.
+    for tags, pulls, expected in ((13, 9, "PASS"), (13, 14, "WARN"), (13, 15, "WARN"),
+                                  (12, 9, "SKIP"), (15, 9, "SKIP")):
+        with patch.object(host, "run", side_effect=[event(tags, ""), event(pulls, "")]) as query:
+            assert loader_requests(13000000, 14000000)[0] == expected
+            assert all("_SYSTEMD_UNIT=ollama.service" in call.args for call in query.call_args_list)
+
     report: dict[str, dict] = {key: {"status": "PASS"} for key in (
         "generation", "sleep/setup", "memory", "system/failed", "user/failed", "system/" + OLLAMA, "system/" + LOADER)}
     report["display"] = {"status": "PASS", "monitors": 1}
     with patch.object(host, "collect", return_value=report), patch.object(host, "save") as snapshot, \
-            patch.object(gpu, "preflight"), patch(__name__ + ".pull_marker", return_value=(1, 2)), \
+            patch.object(gpu, "preflight"), patch(__name__ + ".loader_requests", return_value=("PASS", {})) as api, \
             patch(__name__ + ".observe_sleep", return_value=(10, 11)) as observe, \
             patch(__name__ + ".wait_units") as units, patch(__name__ + ".lid_cycle", return_value=cycle(short)), \
-            patch(__name__ + ".loader_after", return_value=("PASS", {})) as loader, \
+            patch(__name__ + ".loader_after", return_value=("PASS", {"start_us": 13, "end_us": 14})) as loader, \
             patch(__name__ + ".diagnose") as probe, patch("builtins.input", return_value=""), \
             patch(__name__ + ".gpu_journal", return_value=("PASS", {})), \
             patch(__name__ + ".save") as save_session, patch("builtins.print"):
         assert collect("lid", None) == 0 and snapshot.call_count == 2 and probe.call_count == 1
-        assert save_session.call_args.args[2][0]["local-models"]["unchanged"]
+        api.assert_called_once_with(13, 14)
         units.side_effect = gpu.ProbeError("unit-failed")
         assert collect("lid", None) == 1 and snapshot.call_count == 4 and probe.call_count == 1
         report["display"]["monitors"] = 2
@@ -670,6 +677,7 @@ def lid_self_test():
         loader.return_value = ("SKIP", {})
         assert collect("lid", None) == 2
         assert save_session.call_args.args[2][0]["local-models"]["status"] == "SKIP"
+        api.assert_called_once()
         report["display"]["status"] = "SKIP"
         checks = {}
         lid_snapshot(checks, "after-host")
