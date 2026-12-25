@@ -24,17 +24,19 @@
 # устройств). Так замена реализации слота остаётся правкой одной фичи (SLOT-3).
 # Доставка — дропин uwsm/env.d/* (man uwsm(1)), чтобы не делить владение
 # uwsm/env с прокси-переменными (ARCH-1); тексты — в приватной части (STR-6).
-# Курсор и Qt-платформа (XCURSOR_*, QT_QPA_PLATFORMTHEME) — значения решены в
-# профиле реализации (DESIGN_SYSTEM.md P.3.6), не читаются из палитры, поэтому
-# владение ими у фичи `theme` не отбирается (DOT-7 — единственный механизм
-# доставки переменных графической сессии именно здесь, у session-hyprland).
+# Параметры курсора GTK фича theme передаёт в UWSM через my.theme.palette (DESK-6).
+# Переменные графической сессии доставляет только UWSM (DOT-7).
 # QT_QPA_PLATFORMTHEME=qt5ct годится и для Qt6 (Приложение I.6, M7 — ПРОВЕРЕНО 2026-11-14
 # по метаданным плагина): libqt6ct.so из qt6ct 0.11 объявляет ключи `qt6ct` и `qt5ct`, так
 # что одно значение подхватывают оба поколения Qt.
 # Зависимости: display-manager (сессия должна быть предложена менеджером входа);
 # tunnel-facts (my.tunnel.*, опционально); host-facts (my.host.gpu.*BusId) и
 # gpu-hybrid (симлинки /dev/dri/by-host/*) — только чтение фактов (ARCH-3).
-_: {
+{ config, ... }:
+let
+  inherit (config.my.theme.palette) cursorName cursorSize;
+in
+{
   flake.modules.nixos.session-hyprland =
     {
       config,
@@ -121,8 +123,8 @@ _: {
         })
         {
           "xdg/uwsm/env.d/20-theme".text = ''
-            export XCURSOR_THEME=Bibata-Modern-Ice
-            export XCURSOR_SIZE=24
+            export XCURSOR_THEME=${lib.escapeShellArg cursorName}
+            export XCURSOR_SIZE=${lib.escapeShellArg cursorSize}
             export QT_QPA_PLATFORMTHEME=qt5ct
             # R7.1, DSN-CMP-18: без этого LibreOffice под Hyprland не находит
             # распознанное окружение рабочего стола и откатывается на VCL-плагин

@@ -30,6 +30,10 @@ let
   inherit (palette) neutral;
   inherit (palette) semantic;
   variant = palette.variant.${palette.active};
+  cursor = {
+    name = "Bibata-Modern-Ice";
+    size = palette.shape.cursor;
+  };
 
   qtColorScheme = (import ./_theme-qt-colors.nix { inherit lib; }).mkQtColorScheme {
     inherit neutral semantic;
@@ -37,6 +41,12 @@ let
   };
 in
 {
+  # DESK-6, DSN-SHP-6. Для UWSM нужны строки, для GTK размер остаётся числом.
+  my.theme.palette = {
+    cursorName = cursor.name;
+    cursorSize = toString cursor.size;
+  };
+
   flake.modules.nixos.theme =
     { pkgs, ... }:
     {
@@ -93,9 +103,8 @@ in
           package = pkgs.papirus-icon-theme.override { color = variant.icons; };
         };
         cursorTheme = {
-          name = "Bibata-Modern-Ice";
+          inherit (cursor) name size;
           package = pkgs.bibata-cursors;
-          size = 24;
         };
         gtk3.extraCss = gtkNamedColors;
         gtk4.extraCss = gtkNamedColors;
