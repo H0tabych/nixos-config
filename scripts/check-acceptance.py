@@ -1,0 +1,520 @@
+# R9.12. «just check-acceptance» — локальная диагностика и измерения M2 на ноутбуке.
+"""Система по умолчанию. Внешние запросы только в network, resume и lid."""
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+import errno
+import getpass
+import ipaddress
+import json
+import os
+from pathlib import Path
+import pwd
+import re
+import runpy
+import socket
+import stat
+import statistics
+import subprocess
+import sys
+import tempfile
+import time
+from types import SimpleNamespace
+
+session = SimpleNamespace(**runpy.run_path(str(Path(__file__).with_name("check-session.py"))))
+host = session.host
+# sd-messages.h. UNIT_STARTED бывает и у долгих заданий до завершения работы.
+STARTING = "7d4958e842da4a758f6c1cdc7b36dcc5"
+SUCCESS = "7ad2d189f7e94e70a38c781354912448"
+FAILED = "be02cf6855d2428ba40df7e9d022f03d"
+XRAY = "tunnel-xray.service"
+ROUTE = Path("/run/tunnel/route")
+IP_URL = "https://api.ipify.org"
+DOWNLOAD = "https://speed.cloudflare.com/__down?bytes="
+
+
+def events(*filters, system=True):
+    # journalctl сам отбирает записи. Не запрашиваем MESSAGE, COREDUMP или командную строку.
+    scope = ["--system"] if system else []
+    rows = host.run("journalctl", *scope, "--since=-45days", "-q", "--no-pager", "-n", "500",
+                    "-o", "json", "--output-fields=MESSAGE_ID,_BOOT_ID", *filters, empty_ok=True)
+    return [json.loads(row) for row in rows.splitlines()]
+
+
+def history(unit, boot_id):
+    rows = events("_PID=1", "UNIT=" + unit + ".service", *("MESSAGE_ID=" + key for key in
+                                                           (STARTING, SUCCESS, FAILED)))
+    if not rows:
+        raise host.Unavailable
+    codes = [row["MESSAGE_ID"] for row in rows]
+    metrics = {"completed": codes.count(SUCCESS), "failed": codes.count(FAILED),
+               "limit_reached": len(rows) == 500, "latest_this_boot": rows[-1]["_BOOT_ID"] == boot_id}
+    if codes[-1] == STARTING:
+        return "SKIP", {**metrics, "reason": "completion-unconfirmed"}
+    if codes[-1] == FAILED:
+        return "FAIL", metrics
+    return ("WARN" if FAILED in codes else "PASS"), metrics
+
+
+def crashes(boot_id):
+    # Запись о падении процесса сеанса может лежать в пользовательском журнале.
+    # Не ограничиваем выборку --system и не полагаемся на SYSLOG_IDENTIFIER.
+    rows = events("COREDUMP_COMM=gvfsd-fuse", system=False)
+    if not rows:
+        # Имя процесса в заголовке дампа может отличаться от COREDUMP_COMM.
+        rows = events("MESSAGE_ID=fc2e22bc6ee647b6b90729ab34a250b1", "--grep=gvfsd-fuse", system=False)
+    count = sum(row["_BOOT_ID"] == boot_id for row in rows)
+    return ("WARN" if rows else "PASS"), {"this_boot": count, "previous_boots": len(rows) - count,
+                                          "limit_reached": len(rows) == 500}
+
+
+def gvfs():
+    unit = "gvfs-daemon.service"
+    active = host.unit_properties("user", "Id,ActiveState", [unit])[unit]["ActiveState"] == "active"
+    mount = f"/run/user/{os.getuid()}/gvfs"
+    mounted = host.run("findmnt", "-rn", "-M", mount, "-o", "FSTYPE", empty_ok=True).strip() == "fuse.gvfsd-fuse"
+    accessible = False
+    if mounted:
+        try:
+            accessible = host.run("timeout", "3", "stat", "-c", "%F", mount).strip() == "directory"
+        except host.Unavailable:
+            return "FAIL", {"reason": "mount-inaccessible", "active": active, "mounted": True}
+    return host.verdict(active and mounted and accessible, active=active, mounted=mounted, accessible=accessible)
+
+
+def local():
+    report = host.collect()
+    host.probe(report, "gvfs", gvfs)
+    # Отсутствие доступа к системному журналу не означает отсутствие падений.
+    boot_id = Path("/proc/sys/kernel/random/boot_id").read_text().strip().replace("-", "")
+    if "errors" in report["system/journal"] and "errors" in report["user/journal"]:
+        host.probe(report, "gvfs/crashes", crashes, boot_id)
+    else:
+        report["gvfs/crashes"] = {"status": "SKIP", "reason": "journal-unavailable"}
+    if "errors" in report["system/journal"]:
+        for unit in host.TIMERS:
+            host.probe(report, "history/" + unit, history, unit, boot_id)
+        # У 26.05 для / было другое имя юнита. Не переносим успех на 26.11.
+        host.probe(report, "history/legacy-scrub", history, "btrfs-scrub--", boot_id)
+    else:
+        for unit in host.TIMERS:
+            report["history/" + unit] = {"status": "SKIP", "reason": "journal-unavailable"}
+    host.probe(report, "memory/after", host.memory)
+    host.probe(report, "pressure/after", host.pressure)
+    return report
+
+
+def route():
+    try:
+        value = ROUTE.read_text().strip()
+    except FileNotFoundError:
+        return "tunnel"
+    if value not in ("tunnel", "direct"):
+        raise host.Unavailable
+    return value
+
+
+def expected_ip(label, optional=False):
+    # Эталон берётся у владельца независимо от ответа сервиса, без argv и shell history.
+    if optional:
+        print("Если независимого эталона нет, нажмите Enter. Проверю совпадение двух ответов.")
+    for _ in range(3):
+        raw = getpass.getpass(f"Ожидаемый публичный IPv4 ({label}, скрытый ввод): ").strip()
+        if optional and not raw:
+            return None
+        try:
+            value = ipaddress.IPv4Address(raw)
+            if value.is_global and not value.is_multicast:
+                return value
+        except ValueError:
+            pass
+        print("Нужен публичный IPv4 без порта. Для отмены нажмите Ctrl+C.")
+    raise ValueError
+
+
+def curl(url, seconds, *options):
+    return subprocess.run(
+        ["curl", "--disable", "--noproxy", "*", "--ipv4", "--silent", "--fail", "--proto", "=https",
+         "--max-time", str(seconds), *options, url],
+        stdin=subprocess.DEVNULL, capture_output=True, timeout=seconds + 1, check=True,
+        env={**os.environ, "LC_ALL": "C"},
+    ).stdout
+
+
+def exit_ip(url):
+    return ipaddress.IPv4Address(curl(url, 3, "--max-filesize", "64").decode("ascii").strip())
+
+
+def exit_matches(expected, target):
+    try:
+        if route() != target:
+            return False
+        answer = exit_ip(IP_URL)
+        return answer == expected and route() == target
+    except (OSError, ValueError, subprocess.SubprocessError, host.Unavailable):
+        return None
+
+
+def verify_exit(expected, target):
+    answers = []
+    for url in (IP_URL, "https://ifconfig.me/ip"):
+        try:
+            answers.append(exit_ip(url))
+        except (OSError, ValueError, subprocess.SubprocessError):
+            continue
+    metrics = {"route": target, "answers": len(answers), "independent_reference": expected is not None}
+    if route() != target:
+        return "SKIP", {**metrics, "reason": "route-changed"}
+    if len(set(answers)) > 1 or expected is not None and any(a != expected for a in answers):
+        return "FAIL", {**metrics, "reason": "exit-mismatch"}
+    if len(answers) < 2:
+        return "SKIP", {**metrics, "reason": "external-unavailable"}
+    if expected is None:
+        return "SKIP", {**metrics, "reason": "matching-answers-without-reference"}
+    return "PASS", metrics
+
+
+def ipv6_route():
+    # connect() без send() на UDP проверяет выбор пути ядром, не посылая пакетов.
+    # При наличии пути ещё нужен независимый контроль фактического запрета.
+    try:
+        with socket.socket(socket.AF_INET6, socket.SOCK_DGRAM) as sock:
+            sock.connect(("2606:4700:4700::1111", 53))
+    except OSError as error:
+        if error.errno in (errno.ENETUNREACH, errno.EAFNOSUPPORT, errno.EACCES):
+            return "PASS", {"routable": False}
+        raise
+    return "SKIP", {"reason": "ipv6-route-needs-capture"}
+
+
+def xray_counters():
+    row = host.unit_properties("system", "Id,InvocationID,CPUUsageNSec", [XRAY])[XRAY]
+    cpu = int(row["CPUUsageNSec"])
+    if not row["InvocationID"] or not 0 <= cpu < 2**64 - 1:
+        raise host.Unavailable
+    return row["InvocationID"], cpu
+
+
+def tcp_rtt(expected):
+    # RTT уже установленного соединения Xray с выходом. Не измеряем путь
+    # до CDN вместо выхода. При неоднозначности или другом адресе пропускаем.
+    uid = pwd.getpwnam("tunnel-xray").pw_uid
+    rows = host.run("ss", "-HntieO", "state", "established")
+    values = []
+    for line in rows.splitlines():
+        fields = line.split()
+        if len(fields) < 4 or f"uid:{uid}" not in fields:
+            continue
+        peer = fields[3].rsplit(":", 1)[0]
+        if peer in (str(expected), f"[::ffff:{expected}]"):
+            match = re.search(r"\brtt:(\d+(?:\.\d+)?)/", line)
+            if match:
+                values.append(float(match[1]))
+    return statistics.median(values) if values else None
+
+
+def download(expected, target, size):
+    # После закрытия curl завершается и TCP-сеанс выхода. Берём образец во
+    # время передачи. Для дозамера RTT достаточно 1 МБ с ограничением скорости.
+    limit = ("--limit-rate", "500000") if size == 1_000_000 else ()
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        task = pool.submit(curl, DOWNLOAD + str(size), 120, "--output", os.devnull,
+                           "--max-filesize", str(size), "--speed-limit", "1024", "--speed-time", "5",
+                           *limit, "--write-out", "%{response_code} %{size_download} %{time_starttransfer} %{time_total}")
+        rtt = None
+        if target == "tunnel":
+            for _ in range(10):
+                time.sleep(0.25)
+                if task.done():
+                    break
+                try:
+                    rtt = tcp_rtt(expected)
+                except (host.Unavailable, OSError, KeyError, subprocess.TimeoutExpired):
+                    break
+                if rtt is not None:
+                    break
+        return task.result(), rtt
+
+
+def transfer(expected, target, size):
+    if exit_matches(expected, target) is not True:
+        raise host.Unavailable
+    before, counter = xray_counters()
+    started = time.monotonic()
+    raw, rtt = download(expected, target, size)
+    elapsed = time.monotonic() - started
+    after, current = xray_counters()
+    code, received, ttfb, total = raw.split()
+    if (code != b"200" or int(received) != size or not 0 < float(ttfb) <= float(total)
+            or before != after or current < counter or route() != target):
+        raise host.Unavailable
+    result = {"ttfb_ms": float(ttfb) * 1000, "mbit_s": size * 8 / 1e6 / float(total),
+              "cpu_one_core_pct": (current - counter) / 1e7 / elapsed}
+    if rtt is not None:
+        result["rtt_ms"] = rtt
+    return result
+
+
+def performance(expected, target, size=50_000_000):
+    runs = []
+    for _ in range(3):
+        try:
+            runs.append(transfer(expected, target, size))
+        except (subprocess.SubprocessError, host.Unavailable, OSError, KeyError, ValueError):
+            return "SKIP", {"reason": "incomplete-series", "completed": len(runs), "route": target}
+    keys = set.intersection(*(set(run) for run in runs))
+    if size == 1_000_000:
+        keys &= {"rtt_ms"}
+    medians = {k: round(statistics.median(run[k] for run in runs), 3) for k in sorted(keys)}
+    metrics = {"route": target, "completed": 3, "bytes_each": size, "median": medians}
+    if target == "tunnel" and "rtt_ms" not in medians:
+        return "SKIP", {**metrics, "reason": "exit-rtt-unconfirmed"}
+    return "PASS", metrics
+
+
+def fail_fast():
+    # Новое TCP-соединение по уже проверенному адресу, без времени DNS.
+    # Скрипт не останавливает клиент. Падение сервера не равно проверке kill switch.
+    address = socket.gethostbyname("api.ipify.org")
+    with socket.create_connection((address, 443), timeout=3):
+        pass
+    print("Остановите клиент вручную в другом терминале. Жду до 60 с.", flush=True)
+    deadline = time.monotonic() + 60
+    while time.monotonic() < deadline:
+        if host.unit_properties("system", "Id,ActiveState", [XRAY])[XRAY]["ActiveState"] == "inactive":
+            break
+        time.sleep(0.2)
+    else:
+        raise host.Unavailable
+    started = time.monotonic()
+    try:
+        with socket.create_connection((address, 443), timeout=2):
+            return "FAIL", {"reason": "tcp-connected"}
+    except OSError as error:
+        elapsed = time.monotonic() - started
+        rejected = error.errno in (errno.ENETUNREACH, errno.EHOSTUNREACH, errno.ECONNREFUSED, errno.EACCES)
+        return host.verdict(rejected and elapsed <= 2, rejected=rejected, elapsed_ms=round(elapsed * 1000, 2))
+    finally:
+        print("Проба завершена. Сразу запустите клиент вручную и проверьте сеть.", flush=True)
+
+
+def switch(target, expected):
+    if route() == target:
+        raise host.Unavailable
+    input(f"Подготовьте переключение в {target}. Нажмите Enter здесь ПЕРЕД подтверждением в другом окне. ")
+    start = time.monotonic()
+    while time.monotonic() - start < 5:
+        if route() == target:
+            result = exit_matches(expected, target)
+            if result is False:
+                return "FAIL", {"reason": "wrong-exit"}
+            if result:
+                elapsed = time.monotonic() - start
+                if elapsed <= 5 and session.finished(f"route-switch@{target}.service", start, start):
+                    return "PASS", {"route": target, "upper_bound_ms": round(elapsed * 1000, 2)}
+        time.sleep(0.1)
+    # Ручная задержка до подтверждения неизвестна. Превышение верхней
+    # границы само по себе не доказывает нарушение VPN-A16.
+    return "SKIP", {"reason": "switch-not-confirmed-in-5s", "route": target}
+
+
+def network(report):
+    host.probe(report, "dns", host.dns)
+    host.probe(report, "ipv6-route", ipv6_route)
+    host.probe(report, "killswitch", host.killswitch)
+    target = route()
+    host.probe(report, "m2-local", lambda: host.verdict(session.network(), route=target))
+    print("Маршрут", target, flush=True)
+    expected = expected_ip(target, optional=True)
+    host.probe(report, "exit", verify_exit, expected, target)
+    if expected is None or any(report[k]["status"] != "PASS" for k in ("m2-local", "exit")):
+        return
+    choice = input("Enter — завершить, 1 — 3 × 50 МБ, 2 — смена маршрута, 3 — отказ клиента, "
+                   "4 — RTT в tunnel (3 × 1 МБ): ").strip()
+    if choice == "1":
+        host.probe(report, "performance", performance, expected, target)
+    elif choice == "2":
+        other = "direct" if target == "tunnel" else "tunnel"
+        other_ip = expected_ip(other)
+        if expected == other_ip:
+            raise ValueError
+        host.probe(report, "switch/" + other, switch, other, other_ip)
+    elif choice == "3":
+        host.probe(report, "fail-fast", fail_fast)
+    elif choice == "4" and target == "tunnel":
+        host.probe(report, "rtt", performance, expected, target, 1_000_000)
+    elif choice:
+        raise ValueError
+
+
+def report_path():
+    parent = Path.home() / "g9-probe"
+    parent.mkdir(mode=0o700, exist_ok=True)
+    info = parent.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022:
+        raise host.Unavailable
+    return Path(tempfile.mkdtemp(prefix="acceptance-R9.12-", dir=parent)) / "report.json"
+
+
+def collect(mode, path):
+    initial = session.generation()
+    if set(initial) != {"current", "booted"}:
+        raise host.Unavailable
+    checks = {}
+    try:
+        if mode == "live":
+            checks = local()
+        elif mode == "network":
+            network(checks)
+        else:
+            expected = expected_ip("tunnel")
+            print("Начните независимый контроль утечек до сна. Сама проба его не подтверждает.", flush=True)
+            return session.collect(mode, path, lambda: exit_matches(expected, "tunnel"))
+    except (KeyboardInterrupt, EOFError):
+        checks["stop"] = {"status": "SKIP", "reason": "interrupted"}
+    except ValueError:
+        checks["stop"] = {"status": "SKIP", "reason": "invalid-input"}
+    except (host.Unavailable, OSError):
+        checks["stop"] = {"status": "SKIP", "reason": "probe-unavailable"}
+    if initial != session.generation():
+        checks["generation"] = {"status": "SKIP", "reason": "generation-changed"}
+    session.save(path, mode, [checks], initial)
+    for label, item in checks.items():
+        if mode != "live" or item["status"] != "PASS":
+            print(item["status"], label, item.get("reason", ""))
+    print(path)
+    states = {item["status"] for item in checks.values()}
+    return 1 if "FAIL" in states else 0 if states == {"PASS"} else 2
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("mode", nargs="?", default="live", choices=("live", "network", "resume", "lid", "self-test"))
+    mode = parser.parse_args().mode
+    if mode == "self-test":
+        self_test()
+        return 0
+    if (os.getuid() == 0 or Path("/proc/1/comm").read_text().strip() != "systemd"
+            or mode != "live" and not (sys.stdin.isatty() and sys.stdout.isatty())):
+        parser.error("запускайте от обычного пользователя в терминале ноутбука")
+    os.umask(0o077)
+    try:
+        return collect(mode, report_path())
+    except (OSError, host.Unavailable):
+        parser.error("не удалось подтвердить поколение или записать отчёт в ~/g9-probe/")
+
+
+def self_test():
+    from unittest.mock import patch
+
+    # Переиспользуемые пробы имеют свои наборы фикстур и свой __main__.
+    for script in ("check-host.py", "check-gpu.py", "check-session.py"):
+        subprocess.run([sys.executable, "-I", str(Path(__file__).with_name(script)), "self-test"], check=True)
+
+    def event(code, boot="previous"):
+        return json.dumps({"_BOOT_ID": boot, "MESSAGE_ID": code})
+
+    with patch.object(host, "run") as run:
+        run.return_value = "\n".join([event(STARTING), event(SUCCESS), event(FAILED), event(SUCCESS, "current")])
+        status, values = history("nix-gc", "current")
+        assert status == "WARN" and values["completed"] == 2 and values["failed"] == 1
+        assert values["latest_this_boot"] and "previous" not in json.dumps(values)
+        assert "--output-fields=MESSAGE_ID,_BOOT_ID" in run.call_args.args
+        run.return_value = event(STARTING)
+        assert history("fstrim", "current")[0] == "SKIP"
+        run.return_value = event(FAILED)
+        assert history("fstrim", "current")[0] == "FAIL"
+        run.return_value = event(SUCCESS)
+        assert history("fstrim", "current") == ("PASS", {"completed": 1, "failed": 0,
+                                                       "limit_reached": False, "latest_this_boot": False})
+        assert crashes("current")[1]["previous_boots"] == 1
+        assert "--system" not in run.call_args.args and "COREDUMP_COMM=gvfsd-fuse" in run.call_args.args
+        run.return_value = ""
+        missing = {}
+        host.probe(missing, "gc", history, "nix-gc", "current")
+        assert missing["gc"]["status"] == "SKIP"
+        with patch.object(host, "unit_properties", return_value={"gvfs-daemon.service": {"ActiveState": "active"}}):
+            assert gvfs()[0] == "FAIL"
+            run.side_effect = ["fuse.gvfsd-fuse", "directory"]
+            assert gvfs()[0] == "PASS"
+
+    ip = ipaddress.IPv4Address("192.0.2.1")
+    with patch(__name__ + ".route", return_value="tunnel") as state, \
+            patch(__name__ + ".curl", return_value=b"192.0.2.1\n") as fetch:
+        assert exit_matches(ip, "tunnel") is True
+        assert verify_exit(None, "tunnel")[1]["reason"] == "matching-answers-without-reference"
+        assert verify_exit(ip, "tunnel")[0] == "PASS"
+        fetch.return_value = b"192.0.2.2"
+        assert exit_matches(ip, "tunnel") is False
+        assert verify_exit(ip, "tunnel")[0] == "FAIL"
+        fetch.return_value = b"bad"
+        assert exit_matches(ip, "tunnel") is None
+        fetch.side_effect = subprocess.TimeoutExpired("private", 1)
+        assert exit_matches(ip, "tunnel") is None
+        state.return_value = "direct"
+        assert exit_matches(ip, "tunnel") is False
+    with patch("pwd.getpwnam", return_value=SimpleNamespace(pw_uid=42)), \
+            patch.object(host, "run", return_value="0 0 local 192.0.2.1:443 uid:42 rtt:23.1/2.5") as run:
+        assert tcp_rtt(ip) == 23.1
+        run.return_value = "0 0 local [::ffff:192.0.2.1]:443 uid:42 rtt:22/1"
+        assert tcp_rtt(ip) == 22
+        run.return_value = "0 0 local 192.0.2.1:443 uid:142 rtt:23.1/2.5"
+        assert tcp_rtt(ip) is None
+    with patch(__name__ + ".transfer") as download:
+        download.side_effect = [{"rtt_ms": n, "mbit_s": 10*n} for n in (4, 10, 1)]
+        status, metrics = performance(ip, "tunnel")
+        assert status == "PASS" and metrics["median"] == {"rtt_ms": 4, "mbit_s": 40}
+        download.side_effect = [{"rtt_ms": n, "mbit_s": 10*n} for n in (4, 10, 1)]
+        assert performance(ip, "tunnel", 1_000_000)[1]["median"] == {"rtt_ms": 4}
+        download.side_effect = [{"rtt_ms": 1}, {}, {"rtt_ms": 3}]
+        assert performance(ip, "tunnel")[0] == "SKIP"
+        download.side_effect = [host.Unavailable()]
+        assert performance(ip, "direct")[0] == "SKIP"
+    with patch(__name__ + ".exit_matches", return_value=True), patch(__name__ + ".route", return_value="direct"), \
+            patch(__name__ + ".curl", return_value=b"200 50000000 0.9 10") as curl_mock, \
+            patch(__name__ + ".xray_counters", side_effect=[("same", 1), ("same", 1000000001)] * 4), \
+            patch.object(time, "monotonic", side_effect=[0, 10] * 4):
+        assert transfer(ip, "direct", 50_000_000) == {"ttfb_ms": 900, "mbit_s": 40, "cpu_one_core_pct": 10}
+        for data in (b"200 20000 0.1 1", b"302 50000000 1 1", b"200 50000000 0 0"):
+            curl_mock.return_value = data
+            assert performance(ip, "direct")[0] == "SKIP"
+    with patch("builtins.input"), patch(__name__ + ".route", side_effect=["direct", "tunnel"] * 2), \
+            patch(__name__ + ".exit_matches", return_value=True), patch.object(session, "finished", return_value=True), \
+            patch.object(time, "monotonic", side_effect=[0, 1, 5, 0, 1, 5.01, 6]), patch.object(time, "sleep"):
+        assert switch("tunnel", ip)[0] == "PASS"
+        assert switch("tunnel", ip)[0] == "SKIP"
+    with patch.object(socket, "gethostbyname", return_value=str(ip)), patch.object(socket, "create_connection") as tcp, \
+            patch.object(host, "unit_properties", return_value={XRAY: {"ActiveState": "inactive"}}), \
+            patch("builtins.print"):
+        for elapsed, error, expected in ((2, OSError(errno.ENETUNREACH, "private"), "PASS"),
+                                         (2.01, OSError(errno.EHOSTUNREACH, "private"), "FAIL"),
+                                         (0.1, TimeoutError(), "FAIL"), (0.1, tcp.return_value, "FAIL")):
+            tcp.side_effect = [tcp.return_value, error]
+            with patch.object(time, "monotonic", side_effect=[0, 0, 1, 1 + elapsed]):
+                assert fail_fast()[0] == expected
+    generation = {"booted": "a" * 32, "current": "a" * 32}
+    with tempfile.TemporaryDirectory() as work, patch.object(Path, "home", return_value=Path(work)), \
+            patch.object(session, "generation", return_value=generation), patch("builtins.print"), \
+            patch(__name__ + ".expected_ip", return_value=ip), patch.object(session, "network", return_value=True), \
+            patch(__name__ + ".route", return_value="tunnel"), patch.object(host, "dns", return_value=("PASS", {})), \
+            patch(__name__ + ".ipv6_route", return_value=("PASS", {})), \
+            patch.object(host, "killswitch", return_value=("PASS", {})), patch("builtins.input", return_value=""), \
+            patch(__name__ + ".curl", return_value=b"192.0.2.1") as fetch:
+        path = report_path()
+        assert collect("network", path) == 0
+        data = json.loads(path.read_text())
+        assert data["leaks"]["status"] == "SKIP" and data["generation"] == generation
+        assert str(ip) not in path.read_text() and IP_URL not in path.read_text()
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600 and stat.S_IMODE(path.parent.stat().st_mode) == 0o700
+        fetch.reset_mock()
+        with patch(__name__ + ".local", return_value={"test": {"status": "PASS"}}):
+            assert collect("live", report_path()) == 0
+        fetch.assert_not_called()
+        with patch.object(session, "collect", return_value=2) as sleep:
+            for mode in ("resume", "lid"):
+                assert collect(mode, path) == 2 and sleep.call_args.args[0] == mode
+                assert sleep.call_args.args[2]() is True
+    print("check-acceptance self-test OK")
+
+
+if __name__ == "__main__":
+    sys.exit(main())
