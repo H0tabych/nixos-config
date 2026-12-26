@@ -31,16 +31,21 @@ let
     state_dir="$XDG_STATE_HOME"
     export AI_AGENT_KEYFILE_DSH="$TMPDIR/fixture"
     echo '<test>' > "$AI_AGENT_KEYFILE_DSH"
-    set --
-    ${adapter.shell}
+    configure() {
+      ${adapter.shell}
+    }
+    configure
     for arg in "''${extra_env[@]}"; do
       if [[ "$arg" != --env ]]; then export "$arg"; fi
     done
     # У тестовой службы только loopback. У каждого сервера свой свободный порт.
     test "''${extra_bin_args[-2]}" = --port
     extra_bin_args[-1]=0
+    web=("''${extra_bin_args[@]}")
+    set -- test
+    configure "$@"
 
-    timeout 300s node --expose-internals --input-type=module - "$bin" "''${extra_bin_args[@]}" <<'JS'
+    timeout 360s node --expose-internals --input-type=module - "$bin" "''${#web[@]}" "''${web[@]}" "''${extra_bin_args[@]}" "$@" <<'JS'
     import assert from 'node:assert/strict'
     import { spawn } from 'node:child_process'
     import { once } from 'node:events'
@@ -53,11 +58,17 @@ let
 
     const { load } = require('js-yaml')
     const { startMockLlmServer } = await import(require.resolve('@deepseek-ai/dsh-llm-mock-server'))
-    const [bin, ...args] = process.argv.slice(2)
+    const [bin, webCount, ...args] = process.argv.slice(2)
+    const web = args.slice(0, Number(webCount))
+    const headless = args.slice(Number(webCount))
     const browser = await chromium.launch({ headless: true })
+    const outputOf = reply => typeof reply.content === 'string' ? reply.content
+      : reply.content.map(c => c.text).join('\n')
     let stage
-    async function check(tool, decision, saved) {
+    async function check(operation, decision, saved) {
       stage = 'setup'
+      const read = operation === 'read' || operation === 'headless'
+      const tool = read ? 'bash' : operation
       const dir = mkdtempSync(process.env.TMPDIR + '/project-')
       const file = dir + '/proof'
       const tag = crypto.randomUUID()
@@ -68,21 +79,35 @@ let
         mkdirSync(profile, { recursive: true })
         writeFileSync(patch, saved)
       }
-      const input = tool === 'write'
+      if (read) writeFileSync(dir + '/sample', tag)
+      const input = read ? { command: 'cat sample', description: 'Read a test marker' } : tool === 'write'
         ? { file_path: 'proof', content: tag }
         : { command: 'echo START-' + tag + '; printf %s ' + tag + ' > proof', description: 'Write a test marker' }
-      if (decision) Object.assign(input, { sandbox_permissions: 'workspace-write', justification: 'Test ' + tag })
+      if (!read && decision) Object.assign(input, { sandbox_permissions: 'workspace-write', justification: 'Test ' + tag })
       const mock = await startMockLlmServer({
         host: '127.0.0.1', port: 0, sequence: ['tool_call_success', 'success'], repeatLast: true,
         toolName: tool, toolArguments: JSON.stringify(input),
       })
-      const server = spawn(bin, args, {
-        cwd: dir, stdio: ['ignore', 'pipe', 'pipe'],
+      const result = () => mock.requests.flatMap(r => r.body.messages).flatMap(m => m.content)
+        .find(c => c.type === 'tool_result' && c.tool_use_id === 'mock-call-1')
+      const cli = operation === 'headless'
+      const server = spawn(bin, cli ? headless : web, {
+        cwd: dir, stdio: cli ? 'ignore' : ['ignore', 'pipe', 'pipe'],
         env: { ...process.env, HOME: dir, DSH_HOME: home, DEEPSEEK_BASE_URL: mock.baseURL },
       })
       const exited = once(server, 'exit')
       let page
       try {
+        if (cli) {
+          stage = 'headless exit'
+          assert.deepEqual(await exited, [0, null])
+          stage = 'missing headless denial'
+          const reply = result()
+          assert.equal(reply?.is_error, true)
+          assert(outputOf(reply).includes('tool "bash" requires approval, but no approval channel is available'))
+          assert(!outputOf(reply).includes(tag))
+          return
+        }
         stage = 'start'
         const url = await new Promise((resolve, reject) => {
           for (const stream of [server.stdout, server.stderr]) {
@@ -131,23 +156,33 @@ let
           })
           return (await response.json()).result.value.reason
         }, sessionId)
-        if (decision) {
-          stage = 'pending approval'
+        async function approve(label, expected, answer) {
+          stage = label
           assert.equal(await wait(), 'input-required')
           const panel = page.locator('[data-approval-key]')
           await panel.waitFor()
-          assert((await panel.textContent()).includes(tag))
+          const key = await panel.getAttribute('data-approval-key')
+          assert(key && (await panel.textContent()).includes(expected))
           assert(!existsSync(file))
-          await panel.getByRole('button', { name: decision, exact: true }).click()
-          await panel.waitFor({ state: 'detached' })
+          assert(!result())
+          await panel.getByRole('button', { name: answer, exact: true }).click()
+          // Следующий запрос может сразу занять место предыдущего.
+          await page.waitForFunction(old => !Array.from(document.querySelectorAll('[data-approval-key]'))
+            .some(el => el.getAttribute('data-approval-key') === old), key)
         }
+        if (tool === 'bash') await approve('command approval', input.command, read ? decision : 'Allow once')
+        if (!read && decision) await approve('write permission', input.justification, decision)
         stage = 'idle'
         assert.equal(await wait(), 'idle')
         stage = 'missing tool result'
-        const reply = mock.requests.flatMap(r => r.body.messages).flatMap(m => m.content)
-          .find(c => c.type === 'tool_result' && c.tool_use_id === 'mock-call-1')
+        const reply = result()
         assert(reply)
-        if (decision === 'Allow once') {
+        if (read) {
+          stage = 'unexpected read result'
+          assert.equal(!reply.is_error, decision === 'Allow once')
+          assert.equal(outputOf(reply).includes(tag), decision === 'Allow once')
+          if (decision === 'Reject') assert(outputOf(reply).includes('the user rejected tool "bash"'))
+        } else if (decision === 'Allow once') {
           stage = 'allowed operation failed'
           assert(!reply.is_error)
           stage = 'allowed write missing or incorrect'
@@ -158,10 +193,11 @@ let
           if (decision) {
             stage = 'missing rejection'
             assert(reply.is_error)
+            const subject = tool === 'bash' ? 'command' : 'operation'
+            assert(outputOf(reply).includes('the user rejected escalating this ' + subject))
           } else {
             stage = 'missing tool output'
-            const output = typeof reply.content === 'string' ? reply.content
-              : reply.content.map(c => c.text).join('\n')
+            const output = outputOf(reply)
             if (tool === 'bash') {
               // Сбой запуска песочницы не доказывает, что сработал запрет записи.
               stage = 'bash did not start'
@@ -175,7 +211,7 @@ let
         }
       } finally {
         await page?.close()
-        server.kill()
+        if (server.exitCode === null) server.kill()
         await exited
         await mock.close()
       }
@@ -192,11 +228,14 @@ let
       sandbox => [sandbox, { sandbox, approval: sandbox === 'danger-full-access' ? 'never' : 'ask' }]))
     const full = JSON.stringify([{ id: 'permission', config: { presets, defaultPreset: 'danger-full-access' } }])
     for (const saved of [null, full]) {
-      for (const tool of ['write', 'bash']) {
-        for (const decision of [null, 'Reject', 'Allow once']) {
-          const label = [saved ? 'saved' : 'fresh', tool, decision ?? 'no request'].join(' ')
+      for (const operation of ['write', 'bash', 'read', 'headless']) {
+        if (saved && operation === 'headless') continue
+        const decisions = operation === 'headless' ? [null] : operation === 'read'
+          ? ['Reject', 'Allow once'] : [null, 'Reject', 'Allow once']
+        for (const decision of decisions) {
+          const label = [saved ? 'saved' : 'fresh', operation, decision ?? 'no escalation'].join(' ')
           try {
-            await check(tool, decision, saved)
+            await check(operation, decision, saved)
             console.log('PASS', label)
           } catch {
             // URL, cookie и содержимое запросов в журнал сборки не попадают.
@@ -229,7 +268,7 @@ pkgs.testers.runNixOSTest {
     print(machine.succeed(
         "systemd-run --quiet --pipe --wait --property=PrivateNetwork=yes "
         "--uid=tester --working-directory=/home/tester ${check}",
-        timeout=timedelta(minutes=6),
+        timeout=timedelta(minutes=7),
     ))
   '';
 }

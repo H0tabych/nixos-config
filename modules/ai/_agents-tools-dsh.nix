@@ -17,8 +17,8 @@
 #   autonomous → danger-full-access: одобрения не запрашиваются, внутренняя песочница
 #                dsh не нужна — границу даёт песочница лаунчера (AI-SBX-8);
 #   controlled → read-only: workspace-write разрешал запись в проект без вопроса.
-#                Для записи инструмент должен запросить расширение прав. Команды
-#                чтения возможны без подтверждения (AI-A12, tests/dsh-controlled.nix).
+#                На каждую команду Bash нужно согласие, на расширение прав —
+#                отдельное разрешение (AI-A12, tests/dsh-controlled.nix).
 #                ПРОВЕРИТЬ на машине в новой сессии после применения поколения.
 {
   lib,
@@ -28,6 +28,19 @@
   webPortBase,
 }:
 let
+  # Read Only ограничивает запись, но сам по себе допускает команды чтения.
+  # Штатный ask привязан к конкретному вызову. Без канала ответа dsh отказывает.
+  # Не подменяем другие решения и не выдаём права на запись этим подтверждением.
+  confirmBash = writeText "dsh-confirm-bash.mjs" ''
+    export function apply(ctx) {
+      ctx.on('tools/pre-execute', async (exec, next) => {
+        const prior = await next()
+        if (exec.name !== 'bash' || prior.kind !== 'allow') return prior
+        return { kind: 'ask', reason: 'Confirm the Bash command' }
+      })
+    }
+  '';
+
   # Сохранённый defaultPreset приоритетнее DSH_PERMISSION_MODE. В controlled
   # задаём его для новых сессий через --patch. Cordis заменяет config целиком,
   # поэтому сохраняем три режима из packages/bundle/base/cordis.patch.yml.
@@ -39,6 +52,9 @@ let
           read-only: { sandbox: read-only, approval: ask }
           workspace-write: { sandbox: workspace-write, approval: ask }
           danger-full-access: { sandbox: danger-full-access, approval: never }
+    - insert:
+        - id: confirm-bash
+          name: "${confirmBash}"
   '';
 in
 {
