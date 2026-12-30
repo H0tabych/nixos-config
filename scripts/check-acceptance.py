@@ -1,5 +1,5 @@
 # R9.12. «just check-acceptance» — локальная диагностика и измерения M2 на ноутбуке.
-"""Система по умолчанию. Внешние запросы только в network, resume и lid."""
+"""Диагностика без активации. Внешние запросы в network, resume и lid. Применение отдельно через just ops3."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import datetime as dt
@@ -468,7 +468,196 @@ def summary(checks):
     return 2
 
 
+
+# Только явный вызов «just ops3». Ни один режим диагностики сюда не попадает.
+SUDO = "/run/wrappers/bin/sudo"
+PROFILE = Path("/nix/var/nix/profiles/system")
+RESULT = Path(__file__).resolve().parents[1] / "result"
+
+
+def ops_paths():
+    return tuple(p.resolve(strict=True) for p in (
+        Path("/run/current-system"), Path("/run/booted-system"), PROFILE, RESULT))
+
+
+def pool_reserve(usage):
+    size = re.search(r"^\s*Device size:\s*(\d+)\s*$", usage, re.M)
+    free = re.search(r"^\s*Free \(estimated\):\s*(\d+)\s+\(min:\s*(\d+)\)\s*$", usage, re.M)
+    if not size or not free or not 0 <= int(free[2]) <= int(free[1]) <= int(size[1]) or not int(size[1]):
+        raise host.Unavailable
+    return 100 * int(free[2]) / int(size[1])
+
+
+def ops_firewall(read):
+    # Проверяем вывод nft -nn из 26.11. Числа 2 и 10 означают IPv4 и IPv6.
+    # Непредусмотренные разрешающие правила требуют ручного разбора.
+    def rules(table, chain):
+        return [" ".join(line.split()) for line in read(table, chain).splitlines()
+                if line.strip() and line.strip() != "}" and not line.strip().endswith(" {")]
+
+    def lan(line, family, expected):
+        match = re.fullmatch(family + r" daddr \{ ([^{}]+) \} accept", line)
+        return match and set(match[1].split(", ")) == set(expected.split())
+
+    for chain in ("output", "forward"):
+        lines = rules("killswitch", chain)
+        prefix = [f"type filter hook {chain} priority 0; policy drop;"]
+        if chain == "output":
+            prefix.append('oifname "lo" accept')
+        prefix.extend(['oifname "tunnel0" accept', 'oifname "tun0" accept'])
+        if chain == "output":
+            prefix.extend(["meta mark 0x000000ff accept", "meta nfproto 2 udp sport 68 udp dport 67 accept"])
+        tail = lines[len(prefix):]
+        if (lines[:len(prefix)] != prefix or len(tail) != 5
+                or not re.fullmatch(r"meta l4proto \{ (6, 17|17, 6) \} th dport \{ (53, 853|853, 53) \} "
+                                    r"reject with icmpx 3", tail[0])
+                or not lan(tail[1], "ip", "10.0.0.0/8 169.254.0.0/16 172.16.0.0/12 192.168.0.0/16 224.0.0.0/4")
+                or not lan(tail[2], "ip6", "fc00::/7 fe80::/10 ff00::/8")
+                or tail[3:] != ["meta nfproto 10 reject with icmpx 3", "reject with icmpx 3"]):
+            return False
+    rp = rules("nixos-fw", "rpfilter")
+    return (len(rp) == 4 and rp[0] == "type filter hook prerouting priority -140; policy drop;"
+            and rp[1].startswith("meta nfproto 2 udp sport . udp dport { 67 . 68, 68 . 67 } accept")
+            and rp[2:] == ["fib saddr . mark . iif check 1 accept", "jump rpfilter-allow"])
+
+
+def ops_network(previous, target, expected):
+    def read(table, chain):
+        return host.run(SUDO, "-n", str(previous / "sw/bin/nft"), "-nn", "list", "chain", "inet", table, chain)
+
+    if not session.network() or route() != target:
+        return "services-routes-dns"
+    if not ops_firewall(read):
+        return "killswitch-rpfilter"
+    if not host.run("resolvectl", "query", "--type=A", "ifconfig.me").strip():
+        return "dns-query"
+    answer = curl("https://ifconfig.me/ip", 10, "--max-filesize", "64").decode("ascii").strip()
+    if ipaddress.IPv4Address(answer) != expected or route() != target:
+        return "https-exit"
+    return None
+
+
+def ops_root(previous, program, *args):
+    # Сохраняем stdin терминала только для sudo -v до постановки таймера.
+    subprocess.run([SUDO, "-n", str(previous / "sw/bin" / program), *args], check=True,
+                   stdin=subprocess.DEVNULL, umask=0o022)
+
+
+def ops_state(unit, prop):
+    return host.run("systemctl", "show", "m2-revert." + unit, "-p", prop, "--value").strip()
+
+
+def ops3(path):
+    checks = {}
+    stage = "preflight"
+    previous = None
+    armed = stopping = False
+    try:
+        previous, booted, profile, candidate = ops_paths()
+        if (previous != booted or profile != previous or not RESULT.is_symlink()
+                or not os.access(previous / "bin/switch-to-configuration", os.X_OK)):
+            print("Проверьте активную систему, загрузчик и профиль. Повторять test нельзя.")
+            raise host.Unavailable
+        stage = "candidate"
+        attr = ".#nixosConfigurations.sgms-laptop.config.system.build.toplevel.outPath"
+        evaluated = subprocess.run(["nix", "eval", "--offline", "--no-write-lock-file", "--raw", attr],
+                                   stdout=subprocess.PIPE, text=True, check=True, timeout=120).stdout
+        if str(candidate) != evaluated or not os.access(candidate / "bin/switch-to-configuration", os.X_OK):
+            print("Сборка result не соответствует конфигурации.")
+            raise host.Unavailable
+        if previous == candidate:
+            print("Эта сборка уже загружена и активна. Повторная активация не нужна.")
+            return 0
+        subprocess.run(["nvd", "diff", str(previous), str(candidate)], check=True)
+        stage = "storage"
+        reserve = pool_reserve(host.run("btrfs", "filesystem", "usage", "--raw", "/"))
+        status, pairs = snapshot_pairs()
+        if reserve < 15 or status != "PASS" or host.storage("/boot")[0] != "PASS":
+            print("Проверьте резерв Btrfs, снимки и ESP.")
+            raise host.Unavailable
+        print(f"Резерв Btrfs по нижней оценке {reserve:.1f} %. Возраст пары снимков {pairs['pair_age_minutes']} мин.")
+        checks[stage] = {"status": "PASS", "min_percent": round(reserve, 2), **pairs}
+        stage = "reference"
+        target = route()
+        print("Сверьте разницу, свежесть снимков и наличие инструкции отката. Ctrl+C отменяет запуск.")
+        expected = expected_ip(target)
+        stage = "sudo"
+        subprocess.run([SUDO, "-v"], check=True)
+        stage = "before-test"
+        problem = ops_network(previous, target, expected)
+        if problem or ops_paths() != (previous, previous, previous, candidate):
+            stage = problem or "generation-changed"
+            raise host.Unavailable
+        checks[stage] = {"status": "PASS", "route": target}
+        stage = "timer"
+        start = time.monotonic()
+        ops_root(previous, "systemd-run", "--unit=m2-revert", "--on-active=5min",
+                 "--timer-property=AccuracySec=1s", str(previous / "bin/switch-to-configuration"), "test")
+        armed = True
+        if ops_state("timer", "SubState") != "waiting":
+            raise host.Unavailable
+        checks[stage] = {"status": "PASS"}
+        stage = "test"
+        print("Таймер возврата запущен. Пробная активация проверенной сборки.")
+        ops_root(previous, "nixos-rebuild", "test", "--store-path", str(candidate))
+        tested = (candidate, previous, previous, candidate)
+        if ops_paths() != tested:
+            raise host.Unavailable
+        checks[stage] = {"status": "PASS"}
+        stage = "after-test"
+        problem = ops_network(previous, target, expected)
+        if problem:
+            stage = problem
+            raise host.Unavailable
+        checks[stage] = {"status": "PASS", "route": target}
+        stage = "cancel-timer"
+        # Оставляем 30 с запаса. При любой ошибке до stop таймер остаётся вооружён.
+        if (ops_paths() != tested or ops_state("timer", "SubState") != "waiting"
+                or time.monotonic() - start >= 270):
+            raise host.Unavailable
+        stopping = True
+        ops_root(previous, "systemctl", "stop", "m2-revert.timer")
+        armed = False
+        if ops_state("service", "ActiveState") != "inactive" or ops_paths() != tested:
+            raise host.Unavailable
+        checks[stage] = {"status": "PASS"}
+        stage = "boot"
+        print("Сеть и выход проверены. Закрепляю ту же сборку в загрузчике.")
+        ops_root(previous, "nixos-rebuild", "boot", "--store-path", str(candidate))
+        if ops_paths() != (candidate, previous, candidate, candidate):
+            raise host.Unavailable
+        checks[stage] = {"status": "PASS"}
+    except (KeyboardInterrupt, EOFError, OSError, ValueError, KeyError, host.Unavailable, subprocess.SubprocessError):
+        print("Стоп на этапе", stage)
+        checks[stage] = {"status": "FAIL"}
+        if stopping:
+            print("Проверьте таймер и профиль system. До сверки не перезагружайтесь.")
+            print(f"Для возврата после завершения активации: sudo {previous}/bin/switch-to-configuration test")
+        elif armed:
+            print("Дождитесь автоотката. Не запускайте boot. Путь возврата", previous)
+        else:
+            print("Пробная активация не запускалась.")
+    else:
+        print("OPS-3 выполнен. Перезагрузитесь после сохранения работы. При сбое выберите прежнее поколение.")
+    try:
+        session.save(path, "ops3", [checks])
+        print(path)
+    except OSError:
+        print("Не удалось сохранить отчёт OPS-3.")
+    return 0 if checks.get("boot", {}).get("status") == "PASS" else 1
+
+
 def main():
+    if sys.argv[1:] == ["--apply-ops3", "sgms-laptop"]:
+        if (os.getuid() == 0 or Path("/proc/1/comm").read_text().strip() != "systemd"
+                or not sys.stdin.isatty() or not sys.stdout.isatty() or os.getenv("SSH_CONNECTION")):
+            print("Запускайте just ops3 из локального терминала ноутбука от обычного пользователя.")
+            return 2
+        try:
+            return ops3(report_path())
+        except (OSError, host.Unavailable):
+            print("Невозможно подготовить отчёт OPS-3.")
+            return 2
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", nargs="?", default="live", choices=("live", "network", "resume", "lid", "self-test"))
     mode = parser.parse_args().mode
@@ -485,9 +674,108 @@ def main():
         parser.error("не удалось подтвердить поколение или записать отчёт в ~/g9-probe/")
 
 
+def ops_self_test():
+    from unittest.mock import patch
+
+    usage = "Device size: 1000\nFree (estimated): 300 (min: 160)\n"
+    assert pool_reserve(usage) == 16
+    try:
+        pool_reserve("Free (statfs, df): 300")
+    except host.Unavailable:
+        pass
+    else:
+        raise AssertionError("нет нижней оценки")
+    # nft -nn, NixOS 26.11. Удаление или перестановка правил должны блокировать boot.
+    dhcp = "meta nfproto 2 udp sport 68 udp dport 67 accept\n"
+    dns = "meta l4proto { 6, 17 } th dport { 53, 853 } reject with icmpx 3\n"
+    lan = ("ip daddr { 10.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/4 } accept\n"
+           "ip6 daddr { fc00::/7, fe80::/10, ff00::/8 } accept\n")
+    rules = {"rpfilter": ("type filter hook prerouting priority -140; policy drop;\n"
+                          "meta nfproto 2 udp sport . udp dport { 67 . 68, 68 . 67 } accept\n"
+                          "fib saddr . mark . iif check 1 accept\njump rpfilter-allow\n")}
+    for chain in ("output", "forward"):
+        rules[chain] = (f"type filter hook {chain} priority 0; policy drop;\n"
+                        + ('oifname "lo" accept\n' if chain == "output" else "")
+                        + 'oifname "tunnel0" accept\noifname "tun0" accept\n'
+                        + ("meta mark 0x000000ff accept\n" + dhcp if chain == "output" else "")
+                        + dns + lan + "meta nfproto 10 reject with icmpx 3\nreject with icmpx 3\n")
+    assert ops_firewall(lambda _, key: rules[key])
+    for chain, old, new in (("output", dhcp, ""), ("forward", dns, dhcp + dns), ("rpfilter", ". iif ", ""),
+                            ("forward", dns + lan, lan + dns), ("output", "6, 17", "6"),
+                            ("forward", "10.0.0.0/8", "0.0.0.0/0"), ("output", "policy drop", "policy accept")):
+        wrong = {**rules, chain: rules[chain].replace(old, new)}
+        assert not ops_firewall(lambda _, key: wrong[key])
+
+    prev, cand = Path("/old"), Path("/candidate")
+    ip = ipaddress.IPv4Address("192.0.2.1")
+    with patch.object(session, "network", return_value=True), patch(__name__ + ".route", return_value="tunnel"), \
+            patch.object(host, "run", side_effect=lambda *args: rules.get(args[-1], "A")), \
+            patch(__name__ + ".curl", return_value=str(ip).encode()) as fetch:
+        assert ops_network(prev, "tunnel", ip) is None
+        fetch.return_value = b"192.0.2.2"
+        assert ops_network(prev, "tunnel", ip) == "https-exit"
+        assert ops_network(prev, "direct", ip) == "services-routes-dns"
+
+    before = (prev, prev, prev, cand)
+    tested = (cand, prev, prev, cand)
+    done = (cand, prev, cand, cand)
+    for case in ("ok", "profile", "stale", "space", "timer", "test", "network", "expired", "changed",
+                 "race", "interrupt", "boot"):
+        states = [before, before, tested, tested, tested, done]
+        if case == "profile":
+            states[0] = done
+        if case == "changed":
+            states[3] = before
+        timer = ["failed" if case == "timer" else "waiting", "waiting",
+                 "activating" if case == "race" else "inactive"]
+        network = [None, "https-exit" if case == "network" else KeyboardInterrupt() if case == "interrupt" else None]
+        actions = []
+
+        def command(argv, **kwargs):
+            if argv[0] == "nix":
+                return SimpleNamespace(stdout="/stale" if case == "stale" else str(cand))
+            if argv[0] == "nvd" or argv == [SUDO, "-v"]:
+                return
+            assert argv[:2] == [SUDO, "-n"]
+            program = Path(argv[2]).name
+            if program == "nixos-rebuild":
+                assert argv[4:] == ["--store-path", str(cand)]
+                actions.append(argv[3])
+                if case == argv[3]:
+                    raise subprocess.CalledProcessError(1, argv)
+            else:
+                actions.append(program)
+                if program == "systemd-run":
+                    assert "--on-active=5min" in argv and argv[-2:] == ["/old/bin/switch-to-configuration", "test"]
+
+        with patch.object(subprocess, "run", side_effect=command), patch("builtins.print"), \
+                patch(__name__ + ".ops_paths", side_effect=states), patch.object(Path, "is_symlink", return_value=True), \
+                patch.object(os, "access", return_value=True), patch(__name__ + ".route", return_value="tunnel"), \
+                patch(__name__ + ".expected_ip", return_value=ip), patch.object(session, "save") as save, \
+                patch.object(host, "run", return_value=usage.replace("160", "140") if case == "space" else usage), \
+                patch.object(host, "storage", return_value=("PASS", {})), \
+                patch(__name__ + ".snapshot_pairs", return_value=("PASS", {"pair_age_minutes": 60})), \
+                patch(__name__ + ".ops_network", side_effect=network), \
+                patch(__name__ + ".ops_state", side_effect=timer), \
+                patch.object(time, "monotonic", side_effect=[0, 275 if case == "expired" else 20]):
+            assert ops3(Path("/fixture")) == (0 if case == "ok" else 1)
+            assert str(ip) not in json.dumps(save.call_args.args[2])
+        if case in ("profile", "stale", "space"):
+            assert not actions
+        elif case == "timer":
+            assert actions == ["systemd-run"]
+        elif case == "race":
+            assert actions == ["systemd-run", "test", "systemctl"]
+        elif case in ("ok", "boot"):
+            assert actions == ["systemd-run", "test", "systemctl", "boot"]
+        else:
+            assert actions == ["systemd-run", "test"]
+
+
 def self_test():
     from unittest.mock import patch
 
+    ops_self_test()
     # Переиспользуемые пробы имеют свои наборы фикстур и свой __main__.
     for script in ("check-host.py", "check-gpu.py", "check-session.py"):
         subprocess.run([sys.executable, "-I", str(Path(__file__).with_name(script)), "self-test"], check=True)

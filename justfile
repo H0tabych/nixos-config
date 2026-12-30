@@ -31,6 +31,10 @@ check-session mode:
 check-acceptance mode="live":
     nix shell --offline --no-write-lock-file --inputs-from . nixpkgs#python3 --command python3 -I scripts/check-acceptance.py {{quote(mode)}}
 
+# Только из терминала владельца. Шаги 2–4 после сборки и nvd diff, без перезагрузки.
+ops3:
+    nix shell --offline --no-write-lock-file --inputs-from . nixpkgs#python3 --command python3 -I -u scripts/check-acceptance.py --apply-ops3 sgms-laptop
+
 # OPS-2, A2: каждый хост вычисляется до пути derivation, без сборки (тяжёлые
 # unfree-пакеты в CI не собираются). Полная сборка — только у хоста класса vm
 # (build-vm.yml); остальные хосты собираются на машине (OPS-3).
