@@ -67,11 +67,26 @@
       sandbox_opts+=(--pass-env AI_MCP_KEY)
       extra_env+=(--env "AI_MCP_URL=$AI_GATEWAY_URL/mcp")
     fi
-    # Режимы (AI-AGT-1): `autonomous` — как задумано разработчиками (разрешения из
-    # настроек пользователя в ~/.claude, флага нет); `controlled` — подтверждение каждой
-    # правки и команды (`--permission-mode manual`).
+    # AI-A12: manual в 2.1.331 пропускает cat, pwd и git status без вопроса.
+    # В controlled запрашиваем согласие и на такие вызовы Bash. В autonomous
+    # остаются штатные разрешения пользователя.
     if [ "$agent_mode" = controlled ]; then
-      tail_args+=(--permission-mode manual)
+      tail_args+=(--permission-mode manual --settings '{"permissions":{"ask":["Bash"]}}')
+      for ((i = 1; i <= $#; i++)); do
+        case "''${!i}" in
+          --settings|--settings=*)
+            # Claude читает только последнее значение. Нельзя потерять запреты из первого.
+            echo "agent-launcher: в claude --controlled флаг --settings занят правилами Bash" >&2
+            exit 1
+            ;;
+          --)
+            # Флаги должны попасть перед разделителем самого Claude, даже после подкоманды.
+            tail_args+=("''${@:i}")
+            set -- "''${@:1:i-1}"
+            break
+            ;;
+        esac
+      done
     fi
     # Через шлюз не направляем (AI-GW-11): ANTHROPIC_BASE_URL + ANTHROPIC_AUTH_TOKEN
     # перебили бы вход claude.ai и увели запросы на более слабую роль (ПРОВЕРЕНО).
