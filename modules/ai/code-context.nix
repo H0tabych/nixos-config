@@ -19,9 +19,38 @@ _: {
   flake.modules.homeManager.code-context =
     { pkgs, ... }:
     let
+      # R9.12, AI-A16. В 0.1.1 didOpen из фонового обхода и запросы MCP
+      # могут записать два Content-Length подряд в один stdin. Сериализуем
+      # все три вида сообщений клиента, включая ответы на запросы сервера.
+      # Pyright индексирует проект сам. Оставляем наблюдение за изменениями
+      # и явное открытие файлов инструментами без рассылки всего дерева.
+      mcp = pkgs.mcp-language-server;
+      pythonMcp =
+        if mcp.version != "0.1.1" then
+          mcp
+        else
+          mcp.overrideAttrs (old: {
+            postPatch = (old.postPatch or "") + ''
+              substituteInPlace internal/lsp/client.go \
+                --replace-fail 'type Client struct {' 'type Client struct {
+                writeMu sync.Mutex'
+              substituteInPlace internal/lsp/transport.go \
+                --replace-fail 'WriteMessage(c.stdin, ' 'c.writeMessage('
+              cat >> internal/lsp/transport.go <<'GO'
+
+              func (c *Client) writeMessage(msg *Message) error {
+                c.writeMu.Lock()
+                defer c.writeMu.Unlock()
+                return WriteMessage(c.stdin, msg)
+              }
+              GO
+              substituteInPlace internal/watcher/watcher.go \
+                --replace-fail '// Find and open all existing files that match the newly registered patterns' \
+                  'if client, ok := w.client.(*lsp.Client); ok && client.Cmd.Args[0] == "pyright-langserver" { return }'
+            '';
+          });
       lspServer = pkgs.writeShellApplication {
         name = "code-context-lsp";
-        runtimeInputs = [ pkgs.mcp-language-server ];
         text = ''
           usage() {
             echo "usage: code-context-lsp <python|cpp|rust>" >&2
@@ -33,8 +62,12 @@ _: {
           # у Claude переменной нет — его stderr собирает сам Claude и показывает в /mcp.
           [ -z "''${CODE_CONTEXT_LSP_LOG:-}" ] || exec 2>> "$CODE_CONTEXT_LSP_LOG"
 
+          server=${pkgs.lib.getExe mcp}
           case "$1" in
-            python) lsp=(pyright-langserver --stdio) ;;
+            python)
+              server=${pkgs.lib.getExe pythonMcp}
+              lsp=(pyright-langserver --stdio)
+              ;;
             cpp)
               lsp=(clangd)
               # AI-CTX-2: без базы команд компиляции ссылки и вызовы недостоверны.
@@ -52,7 +85,7 @@ _: {
             exit 1
           fi
 
-          exec mcp-language-server --workspace "$PWD" --lsp "''${lsp[0]}" -- "''${lsp[@]:1}"
+          exec "$server" --workspace "$PWD" --lsp "''${lsp[0]}" -- "''${lsp[@]:1}"
         '';
       };
 
