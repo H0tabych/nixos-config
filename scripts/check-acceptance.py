@@ -146,8 +146,32 @@ def generations():
     return ("PASS" if previous is not None else "WARN"), {"active": active, "previous_distinct": previous}
 
 
+def tunnel_listeners():
+    # VPN-A3. В M2 остаются оба входа из my.tunnel.local. ss -e показывает
+    # UID и без доступа к чужим процессам. Не сохраняем строки ss и адреса.
+    uid = pwd.getpwnam("tunnel-xray").pw_uid
+    # На Xray 26.11.9 в ВМ оба TCP-входа постоянны. UDP проверяем при наличии.
+    required = {("tcp", 10808), ("tcp", 10809)}
+    seen = set()
+    for line in host.run("ss", "-HlnteuO").splitlines():
+        fields = line.split()
+        if f"uid:{uid}" not in fields:
+            continue
+        address, port = fields[4].rsplit(":", 1)
+        if address == "*":
+            return host.verdict(False, loopback_only=False)
+        ip = ipaddress.ip_address(address.strip("[]").split("%", 1)[0])
+        if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+            ip = ip.ipv4_mapped
+        if not ip.is_loopback:
+            return host.verdict(False, loopback_only=False)
+        seen.add((fields[0], int(port)))
+    return host.verdict(required <= seen, loopback_only=bool(seen), matched=len(required & seen))
+
+
 def local():
     report = host.collect()
+    host.probe(report, "tunnel/listeners", tunnel_listeners)
     host.probe(report, "gvfs", gvfs)
     host.probe(report, "snapshot-pairs", snapshot_pairs)
     host.probe(report, "profiles", generations)
@@ -887,6 +911,19 @@ def self_test():
         assert exit_matches(ip, "tunnel") is None
         state.return_value = "direct"
         assert exit_matches(ip, "tunnel") is False
+    with patch("pwd.getpwnam", return_value=SimpleNamespace(pw_uid=42)), patch.object(host, "run") as run:
+        sockets = ("tcp LISTEN 0 10 127.0.0.1:10808 *:* uid:42\n"
+                   "udp UNCONN 0 0 [::ffff:127.0.0.1]:10808 *:* uid:42\n"
+                   "tcp LISTEN 0 10 [::1]:10809 *:* uid:42\n")
+        run.return_value = sockets + "tcp LISTEN 0 10 *:9000 *:* uid:142"
+        assert tunnel_listeners() == ("PASS", {"loopback_only": True, "matched": 2})
+        run.return_value = "\n".join(line for line in sockets.splitlines() if line.startswith("tcp"))
+        assert tunnel_listeners()[0] == "PASS"
+        run.return_value = sockets.replace("uid:42", "uid:142", 1)
+        assert tunnel_listeners()[0] == "FAIL"
+        for address in ("*", "0.0.0.0", "[::]", "192.0.2.1", "[::ffff:192.0.2.1]"):
+            run.return_value = sockets + f"udp UNCONN 0 0 {address}:9000 *:* uid:42"
+            assert tunnel_listeners() == ("FAIL", {"loopback_only": False})
     with patch("pwd.getpwnam", return_value=SimpleNamespace(pw_uid=42)), \
             patch.object(host, "run", return_value="0 0 local 192.0.2.1:443 uid:42 rtt:23.1/2.5") as run:
         assert tcp_rtt(ip) == 23.1
