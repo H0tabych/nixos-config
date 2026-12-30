@@ -12,16 +12,11 @@
 # альтернатива (цена — каталог создать руками до первого запуска): `--app-path $HOME/.codex` и
 # `extra_env=(--env "CODEX_HOME=$HOME/.codex")`.
 #
-# Политика уровня 0 — опциями запуска `-c ключ=значение` (значение — TOML), а не файлом: файлы
-# приложения Nix не пишет (DOT-3), а `~/.codex/config.toml` ведёт сам Codex.
+# Политика уровня 0 — аргументы Codex и bwrap (AI-SBX-11). ~/.codex/config.toml ведёт сам Codex.
 # Режимы (AI-AGT-1):
 #   autonomous → approval_policy="on-request", sandbox_mode="danger-full-access"
 #                (границу даёт песочница лаунчера, AI-SBX-8);
-#   controlled → approval_policy="on-request", sandbox_mode="workspace-write".
-#                ПРОВЕРИТЬ: собственная песочница Codex внутри песочницы лаунчера (вложенные
-#                пространства имён); не заработает — `approval_policy="untrusted"` и
-#                `sandbox_mode="read-only"`.
-# `codex exec` всегда использует `approval_policy=never` (по исходнику), поэтому задаём явно.
+#   controlled → workspace-write, подтверждение патчей, команд и вызовов MCP (AI-A12).
 # Телеметрия и проверка обновлений выключены (ARCH-14): обновляет только Nix. `DO_NOT_TRACK`
 # Codex не читает (ПРОВЕРЕНО по бинарнику 0.166.0), поэтому — ключи конфигурации.
 #
@@ -34,7 +29,23 @@
 # Вход в подписку — интерактивно ОДИН раз: `agent-launcher codex login --device-auth` (код
 # вводится в браузере хоста; обратный вызов на 127.0.0.1:1455, которого вне песочницы не видно,
 # не нужен). Дальше — только через лаунчер.
-{ lib, codexCode }:
+{
+  lib,
+  bubblewrap,
+  writeTextDir,
+  codexCode,
+}:
+let
+  # Codex 0.171.0 отклоняет -a untrusted и -c approval_policy="untrusted".
+  # trust_level="untrusted" отключает проектные AGENTS.md (AI-A15). Вместо смены доверия
+  # ограничиваем выбор политики согласования в самом Codex. Только для этого запуска.
+  # Codex требует включить read-only в список допустимых режимов песочницы.
+  controlledPolicy = writeTextDir "codex/requirements.toml" ''
+    allowed_approval_policies = ["untrusted"]
+    allowed_approvals_reviewers = ["user"]
+    allowed_sandbox_modes = ["read-only", "workspace-write"]
+  '';
+in
 {
   name = "codex";
   cloudOnly = true; # по подписке, мимо шлюза (AI-GW-11); в offline не запускается (AI-SBX-5)
@@ -49,14 +60,25 @@
     project_files=$'.codex/|состояние и настройки Codex в проекте'
 
     mode_args=(
-      -c 'approval_policy="on-request"'
       -c 'analytics.enabled=false'
       -c 'check_for_update_on_startup=false'
     )
     if [ "$agent_mode" = controlled ]; then
-      mode_args+=(-c 'sandbox_mode="workspace-write"')
+      # Вложенный bwrap видит только дерево agents-sandbox-exec. Существующую
+      # системную политику нельзя затенять. При ошибке монтирования запуска нет.
+      if [[ -e /etc/codex || -L /etc/codex ]]; then
+        echo "agent-launcher: для controlled нужна сверка системной политики /etc/codex" >&2
+        exit 1
+      fi
+      mode_args=(
+        --unshare-user --die-with-parent --bind / / --dev-bind /dev /dev
+        --overlay-src /etc --overlay-src ${controlledPolicy} --ro-overlay /etc
+        -- "$bin" "''${mode_args[@]}"
+        -c 'sandbox_mode="workspace-write"' -c 'approvals_reviewer="user"'
+      )
+      bin=${lib.getExe bubblewrap}
     else
-      mode_args+=(-c 'sandbox_mode="danger-full-access"')
+      mode_args=(-c 'approval_policy="on-request"' "''${mode_args[@]}" -c 'sandbox_mode="danger-full-access"')
     fi
 
     # Локальные серверы общего списка MCP (нет файла — без них).
@@ -66,6 +88,9 @@
       while IFS= read -r line; do
         case "$line" in "" | "#"*) continue ;; esac
         mcp_args+=(-c "$line")
+        if [[ "$agent_mode" = controlled && "$line" =~ ^mcp_servers\.([a-zA-Z0-9_-]+)\.command= ]]; then
+          mcp_args+=(-c "mcp_servers.''${BASH_REMATCH[1]}.default_tools_approval_mode=\"prompt\"")
+        fi
       done < "$mcp_file"
     fi
     # Вход MCP-шлюза — только когда есть шлюз и ключ (AI-GW-9): ключ значением в окружении.
@@ -76,6 +101,9 @@
         -c "mcp_servers.gateway.url=\"$AI_GATEWAY_URL/mcp\""
         -c 'mcp_servers.gateway.env_http_headers={x-bf-vk="AI_MCP_KEY"}'
       )
+      if [ "$agent_mode" = controlled ]; then
+        mcp_args+=(-c 'mcp_servers.gateway.default_tools_approval_mode="prompt"')
+      fi
     fi
     extra_bin_args=("''${mode_args[@]}" "''${mcp_args[@]}")
   '';
