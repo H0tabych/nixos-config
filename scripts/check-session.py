@@ -253,9 +253,10 @@ def finished(unit, armed, last_awake):
         if row.get("Result") != "success" or row.get("ExecMainCode") != "1" or row.get("ExecMainStatus") != "0":
             raise gpu.ProbeError("unit-failed")
         return True
-    events = host.run("journalctl", "--system", "-b", "--no-pager", "-n", "16", "-o", "json",
-                      "--output-fields=MESSAGE_ID,JOB_ID", "_PID=1", "UNIT=" + unit)
+    events = host.run("journalctl", "--system", "-b", "-q", "--no-pager", "-n", "16", "-o", "json",
+                      "--output-fields=MESSAGE_ID,JOB_ID", "_PID=1", "UNIT=" + unit, empty_ok=True)
     job = None
+    completed = False
     for line in events.splitlines():
         event = json.loads(line)
         stamp = int(event["__MONOTONIC_TIMESTAMP"]) / 1e6
@@ -263,10 +264,14 @@ def finished(unit, armed, last_awake):
             continue
         if event.get("MESSAGE_ID") == "7d4958e842da4a758f6c1cdc7b36dcc5":
             job = event.get("JOB_ID")
+            # Новый запуск отменяет свидетельство успеха предыдущей задачи.
+            completed = False
         if job and event.get("JOB_ID") == job and stamp >= last_awake:
+            if event.get("MESSAGE_ID") == "be02cf6855d2428ba40df7e9d022f03d":
+                raise gpu.ProbeError("unit-failed")
             if event.get("MESSAGE_ID") == "39f53479d3a045ac8e11786248231fbf":
-                return True
-    return False
+                completed = True
+    return completed
 
 
 def network():
@@ -518,7 +523,7 @@ def lid_snapshot(checks, label, embed=False):
     failed = sum(item["status"] == "FAIL" for item in report.values())
     required = ("generation", "sleep/setup", "memory", "display", "system/failed", "user/failed",
                 "system/" + OLLAMA, "system/" + LOADER)
-    missing = [key for key in required if report[key]["status"] != "PASS"]
+    missing = [key for key in required if report.get(key, {}).get("status") != "PASS"]
     checks[label] = {"status": "FAIL" if failed else "SKIP" if missing else "PASS",
                      "failed": failed, "unconfirmed": missing}
     if embed:
@@ -534,7 +539,7 @@ def lid(checks, external=None):
         raise gpu.Busy("invalid-lid-mode")
     long_cycle = choice == "2"
     before = lid_snapshot(checks, "before-host", external is not None)
-    if checks["before-host"]["unconfirmed"]:
+    if checks["before-host"]["status"] != "PASS":
         raise gpu.Busy("see-host-report")
     if before["display"]["monitors"] != 1:
         raise gpu.Busy("disconnect-external-monitor")
@@ -653,6 +658,9 @@ def collect(mode, path, external=None):
                     raise gpu.Busy("external-unavailable-before-sleep")
                 checks["exit-before"] = {"status": "PASS"}
             if mode == "resume":
+                host.probe(checks, "memory-before", host.memory)
+                if checks["memory-before"]["status"] != "PASS":
+                    raise gpu.Busy("check-memory-before-sleep")
                 # После quick предыдущего цикла наша модель может оставаться
                 # в VRAM до штатной выгрузки inference-pre-sleep.
                 if index == 0:
@@ -823,6 +831,14 @@ def lid_self_test():
         checks = {}
         lid_snapshot(checks, "after-host")
         assert checks["after-host"]["status"] == "SKIP"
+        observe.reset_mock()
+        report["display"]["status"] = "PASS"
+        report["other"] = {"status": "FAIL"}
+        assert collect("lid", None) == 1
+        del report["other"], report["display"]
+        assert collect("lid", None) == 2
+        assert "display" in save_session.call_args.args[2][0]["before-host"]["unconfirmed"]
+        observe.assert_not_called()
 
 
 def self_test():
@@ -931,6 +947,17 @@ def self_test():
         assert finished(HIBERNATE, 10, 12)
         journal.return_value = start + "\n" + end.replace('"1"', '"2"')
         assert not finished(HIBERNATE, 10, 12)
+        failed = end.replace("39f53479d3a045ac8e11786248231fbf", "be02cf6855d2428ba40df7e9d022f03d")
+        journal.return_value = start + "\n" + failed
+        rejected("unit-failed", finished, HIBERNATE, 10, 12)
+        assert not finished(HIBERNATE, 12, 12)
+        journal.return_value = start + "\n" + failed.replace('"1"', '"2"')
+        assert not finished(HIBERNATE, 10, 12)
+        second = start.replace('"1"', '"2"').replace("11000000", "14000000")
+        journal.return_value = "\n".join([start, end, second])
+        assert not finished(HIBERNATE, 10, 12)
+        journal.return_value += "\n" + failed.replace('"1"', '"2"').replace("13000000", "15000000")
+        rejected("unit-failed", finished, HIBERNATE, 10, 12)
     units = {name: {"ActiveState": "active", "Result": "success"} for name in NETWORK}
     with patch.object(host, "unit_properties", return_value=units), patch.object(host, "run") as ip, \
             patch.object(host, "routes", return_value=("PASS", {})), patch.object(host, "dns", return_value=("PASS", {})):
@@ -985,11 +1012,19 @@ def self_test():
         assert hibernate_cycle(10, 12)[0] == "SKIP"
     with patch(__name__ + ".resume") as cycle, patch.object(gpu, "preflight"), \
             patch.object(gpu, "models", return_value=[target]), patch.object(gpu, "gpu_bytes"), \
+            patch.object(host, "memory", return_value=("PASS", {})) as memory, \
             patch(__name__ + ".save") as write, patch("builtins.print"):
         cycle.side_effect = lambda data, external: data.update({"quick": {"status": "PASS"}})
         assert collect("resume", None) == 0 and write.call_count == cycle.call_count == 3
         cycle.side_effect = gpu.ProbeError("unit-failed")
         assert collect("resume", None) == 1 and write.call_count == cycle.call_count == 4
+        cycle.reset_mock()
+        memory.return_value = ("FAIL", {"reason": "no-swap"})
+        assert collect("resume", None) == 1 and not cycle.called
+        memory.side_effect = [("PASS", {}), ("WARN", {"reason": "low-swap"})]
+        cycle.side_effect = lambda data, external: data.update({"quick": {"status": "PASS"}})
+        assert collect("resume", None) == 2 and cycle.call_count == 1
+        assert write.call_args.args[2][1]["memory-before"]["reason"] == "low-swap"
     event = '{"__MONOTONIC_TIMESTAMP":"19005","PRIORITY":"6"}'
     with patch.object(host, "run", side_effect=[event, "", event + "\n" + event.replace("19005", "12004"), "", event]), \
             patch.object(host, "matches", return_value={"cpu": 1}):

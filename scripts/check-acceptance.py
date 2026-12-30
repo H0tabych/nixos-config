@@ -233,14 +233,25 @@ def exit_ip(url):
     return ipaddress.IPv4Address(curl(url, 3, "--max-filesize", "64").decode("ascii").strip())
 
 
-def exit_matches(expected, target):
+def exit_sample(expected, target):
     try:
         if route() != target:
-            return False
-        answer = exit_ip(IP_URL)
-        return answer == expected and route() == target
-    except (OSError, ValueError, subprocess.SubprocessError, host.Unavailable):
-        return None
+            return "route-changed"
+        try:
+            answer = exit_ip(IP_URL)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return "external-unavailable"
+        if route() != target:
+            return "route-changed"
+        return "match" if answer == expected else "wrong-exit"
+    except (OSError, ValueError, host.Unavailable):
+        return "route-unavailable"
+
+
+def exit_matches(expected, target):
+    # После сна смена маршрута тоже нарушает условие пробы.
+    result = exit_sample(expected, target)
+    return None if result in ("external-unavailable", "route-unavailable") else result == "match"
 
 
 def verify_exit(expected, target):
@@ -324,14 +335,12 @@ def download(rtt_peer, target, size):
         return task.result(), rtt
 
 
-def transfer(expected, target, size, rtt_peer=None):
-    if exit_matches(expected, target) is not True:
-        raise host.Unavailable
+def transfer(target, size, rtt_peer):
     before, counter = xray_counters()
     started = time.monotonic()
     # У сервера могут быть разные адреса для входящих и исходящих соединений.
     # Отдельный адрес служит только фильтром ss, эталон HTTPS не меняется.
-    raw, rtt = download(rtt_peer or expected, target, size)
+    raw, rtt = download(rtt_peer, target, size)
     elapsed = time.monotonic() - started
     after, current = xray_counters()
     code, received, ttfb, total = raw.split()
@@ -348,8 +357,12 @@ def transfer(expected, target, size, rtt_peer=None):
 def performance(expected, target, size=50_000_000, rtt_peer=None):
     runs = []
     for _ in range(3):
+        result = exit_sample(expected, target)
+        if result != "match":
+            status = "FAIL" if result == "wrong-exit" else "SKIP"
+            return status, {"reason": result, "completed": len(runs), "route": target}
         try:
-            runs.append(transfer(expected, target, size, rtt_peer))
+            runs.append(transfer(target, size, rtt_peer or expected))
         except (subprocess.SubprocessError, host.Unavailable, OSError, KeyError, ValueError):
             return "SKIP", {"reason": "incomplete-series", "completed": len(runs), "route": target}
     keys = set.intersection(*(set(run) for run in runs))
@@ -362,30 +375,45 @@ def performance(expected, target, size=50_000_000, rtt_peer=None):
     return "PASS", metrics
 
 
-def fail_fast():
+def fail_fast(target):
     # Новое TCP-соединение по уже проверенному адресу, без времени DNS.
     # Скрипт не останавливает клиент. Падение сервера не равно проверке kill switch.
     address = socket.gethostbyname("api.ipify.org")
     with socket.create_connection((address, 443), timeout=3):
         pass
-    print("Остановите клиент вручную в другом терминале. Жду до 60 с.", flush=True)
-    deadline = time.monotonic() + 60
-    while time.monotonic() < deadline:
-        if host.unit_properties("system", "Id,ActiveState", [XRAY])[XRAY]["ActiveState"] == "inactive":
-            break
-        time.sleep(0.2)
-    else:
-        raise host.Unavailable
-    started = time.monotonic()
+
+    def state():
+        row = host.unit_properties("system", "Id,ActiveState,InactiveEnterTimestampMonotonic", [XRAY])[XRAY]
+        return row["ActiveState"], int(row["InactiveEnterTimestampMonotonic"])
+
+    if state()[0] != "active" or route() != target:
+        return "SKIP", {"reason": "client-baseline-changed"}
+    armed = time.monotonic()
     try:
-        with socket.create_connection((address, 443), timeout=2):
-            return "FAIL", {"reason": "tcp-connected"}
-    except OSError as error:
-        elapsed = time.monotonic() - started
-        rejected = error.errno in (errno.ENETUNREACH, errno.EHOSTUNREACH, errno.ECONNREFUSED, errno.EACCES)
-        return host.verdict(rejected and elapsed <= 2, rejected=rejected, elapsed_ms=round(elapsed * 1000, 2))
+        print("Остановите клиент вручную в другом терминале. Жду до 60 с.", flush=True)
+        while time.monotonic() < armed + 60:
+            active, stopped = state()
+            if active == "inactive" and stopped / 1e6 >= armed:
+                break
+            time.sleep(0.2)
+        else:
+            return "SKIP", {"reason": "stop-unconfirmed"}
+        if route() != target:
+            return "SKIP", {"reason": "route-changed"}
+        started = time.monotonic()
+        try:
+            with socket.create_connection((address, 443), timeout=2):
+                result = "FAIL", {"reason": "tcp-connected"}
+        except OSError as error:
+            elapsed = time.monotonic() - started
+            rejected = error.errno in (errno.ENETUNREACH, errno.EHOSTUNREACH, errno.ECONNREFUSED, errno.EACCES)
+            result = host.verdict(rejected and elapsed <= 2, rejected=rejected, elapsed_ms=round(elapsed * 1000, 2))
+        if state() != ("inactive", stopped) or route() != target:
+            return "SKIP", {"reason": "stop-window-changed"}
+        return result
     finally:
-        print("Проба завершена. Сразу запустите клиент вручную и проверьте сеть.", flush=True)
+        print("Если остановили клиент, сразу выполните sudo systemctl start tunnel-xray.service "
+              "и проверьте сеть.", flush=True)
 
 
 def switch(target, expected):
@@ -393,15 +421,24 @@ def switch(target, expected):
         raise host.Unavailable
     input(f"Подготовьте переключение в {target}. Нажмите Enter здесь ПЕРЕД подтверждением в другом окне. ")
     start = time.monotonic()
+    # route-switch записывает файл до перезапуска клиента. Ответ старого
+    # клиента в этом промежутке ничего не говорит о новом выходе.
+    finished = False
     while time.monotonic() - start < 5:
-        if route() == target:
-            result = exit_matches(expected, target)
-            if result is False:
-                return "FAIL", {"reason": "wrong-exit"}
-            if result:
+        if not finished:
+            try:
+                finished = session.finished(f"route-switch@{target}.service", start, start)
+            except session.gpu.ProbeError:
+                return "FAIL", {"reason": "switch-unit-failed", "route": target}
+        if finished and time.monotonic() - start < 5:
+            result = exit_sample(expected, target)
+            if result in ("wrong-exit", "route-changed", "route-unavailable"):
+                return ("FAIL" if result == "wrong-exit" else "SKIP"), {"reason": result, "route": target}
+            if result == "match":
                 elapsed = time.monotonic() - start
-                if elapsed <= 5 and session.finished(f"route-switch@{target}.service", start, start):
+                if elapsed <= 5:
                     return "PASS", {"route": target, "upper_bound_ms": round(elapsed * 1000, 2)}
+                break
         time.sleep(0.1)
     # Ручная задержка до подтверждения неизвестна. Превышение верхней
     # границы само по себе не доказывает нарушение VPN-A16.
@@ -437,7 +474,7 @@ def network(report):
             raise ValueError
         host.probe(report, "switch/" + other, switch, other, other_ip)
     elif choice == "3":
-        host.probe(report, "fail-fast", fail_fast)
+        host.probe(report, "fail-fast", fail_fast, target)
     elif choice:
         raise ValueError
 
@@ -911,6 +948,11 @@ def self_test():
         assert exit_matches(ip, "tunnel") is None
         state.return_value = "direct"
         assert exit_matches(ip, "tunnel") is False
+        state.side_effect = host.Unavailable
+        fetch.reset_mock()
+        assert exit_sample(ip, "tunnel") == "route-unavailable"
+        assert exit_matches(ip, "tunnel") is None
+        fetch.assert_not_called()
     with patch("pwd.getpwnam", return_value=SimpleNamespace(pw_uid=42)), patch.object(host, "run") as run:
         sockets = ("tcp LISTEN 0 10 127.0.0.1:10808 *:* uid:42\n"
                    "udp UNCONN 0 0 [::ffff:127.0.0.1]:10808 *:* uid:42\n"
@@ -932,7 +974,7 @@ def self_test():
         assert tcp_rtt(ip) == 22
         run.return_value = "0 0 local 192.0.2.1:443 uid:142 rtt:23.1/2.5"
         assert tcp_rtt(ip) is None
-    with patch(__name__ + ".transfer") as download:
+    with patch(__name__ + ".transfer") as download, patch(__name__ + ".exit_sample", return_value="match") as check:
         download.side_effect = [{"rtt_ms": n, "mbit_s": 10*n} for n in (4, 10, 1)]
         status, metrics = performance(ip, "tunnel")
         assert status == "PASS" and metrics["median"] == {"rtt_ms": 4, "mbit_s": 40}
@@ -942,28 +984,77 @@ def self_test():
         assert performance(ip, "tunnel")[0] == "SKIP"
         download.side_effect = [host.Unavailable()]
         assert performance(ip, "direct")[0] == "SKIP"
-    with patch(__name__ + ".exit_matches", return_value=True), patch(__name__ + ".route", return_value="direct"), \
+        for reason, status in (("wrong-exit", "FAIL"), ("route-changed", "SKIP"), ("external-unavailable", "SKIP")):
+            check.side_effect = ["match", reason]
+            download.side_effect = [{"rtt_ms": 1}]
+            assert performance(ip, "tunnel") == (status, {"reason": reason, "completed": 1, "route": "tunnel"})
+    with patch(__name__ + ".exit_sample", return_value="match"), patch(__name__ + ".route", return_value="direct"), \
             patch(__name__ + ".curl", return_value=b"200 50000000 0.9 10") as curl_mock, \
             patch(__name__ + ".xray_counters", side_effect=[("same", 1), ("same", 1000000001)] * 4), \
             patch.object(time, "monotonic", side_effect=[0, 10] * 4):
-        assert transfer(ip, "direct", 50_000_000) == {"ttfb_ms": 900, "mbit_s": 40, "cpu_one_core_pct": 10}
+        assert transfer("direct", 50_000_000, ip) == {"ttfb_ms": 900, "mbit_s": 40, "cpu_one_core_pct": 10}
         for data in (b"200 20000 0.1 1", b"302 50000000 1 1", b"200 50000000 0 0"):
             curl_mock.return_value = data
             assert performance(ip, "direct")[0] == "SKIP"
-    with patch("builtins.input"), patch(__name__ + ".route", side_effect=["direct", "tunnel"] * 2), \
-            patch(__name__ + ".exit_matches", return_value=True), patch.object(session, "finished", return_value=True), \
-            patch.object(time, "monotonic", side_effect=[0, 1, 5, 0, 1, 5.01, 6]), patch.object(time, "sleep"):
-        assert switch("tunnel", ip)[0] == "PASS"
+    with patch("builtins.input"), patch(__name__ + ".route") as state, \
+            patch(__name__ + ".exit_ip") as answer, patch.object(session, "finished") as finished, \
+            patch.object(time, "monotonic") as clock, patch.object(time, "sleep"):
+        for elapsed, expected in ((5, "PASS"), (5.01, "SKIP")):
+            # Файл уже заменён при первом опросе, но старый выход ещё отвечает.
+            state.side_effect = ["direct", "tunnel", "tunnel"]
+            finished.reset_mock()
+            finished.side_effect = [False, True]
+            answer.side_effect = lambda _: ip if finished.call_count == 2 else peer
+            clock.side_effect = [0, 1, 2, 2, elapsed]
+            assert switch("tunnel", ip)[0] == expected
+            finished.assert_called_with("route-switch@tunnel.service", 0, 0)
+        state.side_effect = ["tunnel", "direct", "direct"]
+        clock.side_effect = [0, 1, 1]
+        finished.side_effect = [True]
+        answer.side_effect = [peer]
+        assert switch("direct", ip) == ("FAIL", {"reason": "wrong-exit", "route": "direct"})
+        state.side_effect = ["direct"]
+        clock.side_effect = [0, 1, 5.01, 6]
+        finished.side_effect = [True]
+        answer.reset_mock()
         assert switch("tunnel", ip)[0] == "SKIP"
+        answer.assert_not_called()
+    active = {XRAY: {"ActiveState": "active", "InactiveEnterTimestampMonotonic": "0"}}
+    inactive = {XRAY: {"ActiveState": "inactive", "InactiveEnterTimestampMonotonic": "1000000"}}
     with patch.object(socket, "gethostbyname", return_value=str(ip)), patch.object(socket, "create_connection") as tcp, \
-            patch.object(host, "unit_properties", return_value={XRAY: {"ActiveState": "inactive"}}), \
-            patch("builtins.print"):
+            patch.object(host, "unit_properties") as unit, patch(__name__ + ".route", return_value="tunnel") as state, \
+            patch("builtins.print") as output, patch.object(time, "sleep"):
         for elapsed, error, expected in ((2, OSError(errno.ENETUNREACH, "private"), "PASS"),
                                          (2.01, OSError(errno.EHOSTUNREACH, "private"), "FAIL"),
                                          (0.1, TimeoutError(), "FAIL"), (0.1, tcp.return_value, "FAIL")):
             tcp.side_effect = [tcp.return_value, error]
+            unit.side_effect = [active, inactive, inactive]
             with patch.object(time, "monotonic", side_effect=[0, 0, 1, 1 + elapsed]):
-                assert fail_fast()[0] == expected
+                assert fail_fast("tunnel")[0] == expected
+        tcp.side_effect = [tcp.return_value, OSError(errno.ECONNREFUSED, "private")]
+        unit.side_effect = [active, inactive, active]
+        with patch.object(time, "monotonic", side_effect=[0, 0, 1, 1.1]):
+            assert fail_fast("tunnel")[1]["reason"] == "stop-window-changed"
+        tcp.side_effect = None
+        unit.side_effect = [inactive]
+        assert fail_fast("tunnel")[1]["reason"] == "client-baseline-changed"
+        unit.side_effect = [active, inactive]
+        state.side_effect = ["tunnel", "direct"]
+        with patch.object(time, "monotonic", side_effect=[0, 0]):
+            assert fail_fast("tunnel")[1]["reason"] == "route-changed"
+        state.side_effect = None
+        unit.side_effect = [active, inactive]
+        with patch.object(time, "monotonic", side_effect=[2, 3, 62]):
+            assert fail_fast("tunnel")[1]["reason"] == "stop-unconfirmed"
+        assert "sudo systemctl start tunnel-xray.service" in output.call_args.args[0]
+        output.reset_mock()
+        unit.side_effect = [active, KeyboardInterrupt()]
+        try:
+            fail_fast("tunnel")
+        except KeyboardInterrupt:
+            assert "sudo systemctl start tunnel-xray.service" in output.call_args.args[0]
+        else:
+            raise AssertionError("Прерывание должно попасть в отчёт")
     generation = {"booted": "a" * 32, "current": "a" * 32}
     with tempfile.TemporaryDirectory() as work, patch.object(Path, "home", return_value=Path(work)), \
             patch.object(session, "generation", return_value=generation), patch("builtins.print"), \
@@ -978,6 +1069,14 @@ def self_test():
         assert data["leaks"]["status"] == "SKIP" and data["generation"] == generation
         assert str(ip) not in path.read_text() and IP_URL not in path.read_text()
         assert stat.S_IMODE(path.stat().st_mode) == 0o600 and stat.S_IMODE(path.parent.stat().st_mode) == 0o700
+        with patch("builtins.input", side_effect=["2", ""]), \
+                patch(__name__ + ".expected_ip", side_effect=[ip, peer]), \
+                patch.object(session, "finished", side_effect=session.gpu.ProbeError("unit-failed")):
+            assert collect("network", path) == 1
+            raw = path.read_text()
+            assert json.loads(raw)["cycles"][0]["switch/direct"] == {
+                "status": "FAIL", "reason": "switch-unit-failed", "route": "direct"}
+            assert str(ip) not in raw and str(peer) not in raw
         for choice, supplied, size, key in (("4", None, 1_000_000, "rtt"), ("4", peer, 1_000_000, "rtt"),
                                             ("1", peer, 50_000_000, "performance")):
             with patch("builtins.input", return_value=choice), \
