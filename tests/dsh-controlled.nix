@@ -8,6 +8,22 @@ let
     dshPolicy = pkgs.callPackage ../modules/ai/_agents-tools-dsh-policy.nix { };
     webPortBase = 11600;
   };
+  # Реальный stdio-сервер только для временного проекта каждого сценария MCP.
+  lsp = pkgs.writeShellScript "test-python-mcp" ''
+    exec ${pkgs.lib.getExe pkgs.mcp-language-server} --workspace "$PWD" \
+      --lsp ${pkgs.pyright}/bin/pyright-langserver -- --stdio
+  '';
+  mcpPatch = pkgs.writeText "test-python.cordis.yml" ''
+    - insert:
+        - id: mcp-lsp-python
+          name: '@deepseek-ai/dsh-mcp-client'
+          config:
+            serverName: lsp-python
+            transport: stdio
+            command: "${lsp}"
+            args: []
+            cwd: !!js process.cwd()
+  '';
   check = pkgs.writeShellScript "dsh-controlled" ''
     set -eo pipefail
     export PATH=${
@@ -45,7 +61,9 @@ let
     set -- test
     configure "$@"
 
-    timeout 360s node --expose-internals --input-type=module - "$bin" "''${#web[@]}" "''${web[@]}" "''${extra_bin_args[@]}" "$@" <<'JS'
+    # На общем раннере шесть запусков web заняли почти 360 с. Ограничиваем
+    # каждый сценарий отдельно, сохраняя общий предел на случай зависания Node.
+    timeout 30m node --expose-internals --input-type=module - "$bin" "''${#web[@]}" "''${web[@]}" "''${extra_bin_args[@]}" <<'JS'
     import assert from 'node:assert/strict'
     import { spawn } from 'node:child_process'
     import { once } from 'node:events'
@@ -65,12 +83,18 @@ let
     const outputOf = reply => typeof reply.content === 'string' ? reply.content
       : reply.content.map(c => c.text).join('\n')
     let stage
-    async function check(operation, decision, saved) {
+    async function check(operation, decision, saved, cli) {
       stage = 'setup'
       const read = operation === 'read' || operation === 'headless'
-      const tool = read ? 'bash' : operation
+      const hover = operation === 'hover'
+      const mcp = hover || operation === 'edit' || operation === 'edit-headless'
+      const tool = mcp ? 'mcp__lsp-python__' + (hover ? 'hover' : 'edit_file')
+        : read ? 'bash' : operation
       const dir = mkdtempSync(process.env.TMPDIR + '/project-')
-      const file = dir + '/proof'
+      const file = dir + (mcp ? '/sample.py' : '/proof')
+      const initial = hover ? 'def marker(value: int) -> int:\n    return value\n' : 'answer = 41\n'
+      if (mcp) writeFileSync(file, initial)
+      const unchanged = () => mcp ? assert.equal(readFileSync(file, 'utf8'), initial) : assert(!existsSync(file))
       const tag = crypto.randomUUID()
       const home = process.env.DSH_HOME + '-' + tag
       const profile = home + '/profiles/web'
@@ -80,18 +104,26 @@ let
         writeFileSync(patch, saved)
       }
       if (read) writeFileSync(dir + '/sample', tag)
-      const input = read ? { command: 'cat sample', description: 'Read a test marker' } : tool === 'write'
-        ? { file_path: 'proof', content: tag }
-        : { command: 'echo START-' + tag + '; printf %s ' + tag + ' > proof', description: 'Write a test marker' }
-      if (!read && decision) Object.assign(input, { sandbox_permissions: 'workspace-write', justification: 'Test ' + tag })
+      let input
+      if (hover) input = { filePath: file, line: 1, column: 6 }
+      else if (mcp) input = { filePath: file, edits: [{ startLine: 1, endLine: 1, newText: 'answer = 42' }] }
+      else if (read) input = { command: 'cat sample', description: 'Read a test marker' }
+      else if (tool === 'write') input = { file_path: 'proof', content: tag }
+      else input = { command: 'echo START-' + tag + '; printf %s ' + tag + ' > proof', description: 'Write a test marker' }
+      if (!read && !mcp && decision) {
+        Object.assign(input, { sandbox_permissions: 'workspace-write', justification: 'Test ' + tag })
+      }
       const mock = await startMockLlmServer({
         host: '127.0.0.1', port: 0, sequence: ['tool_call_success', 'success'], repeatLast: true,
         toolName: tool, toolArguments: JSON.stringify(input),
       })
       const result = () => mock.requests.flatMap(r => r.body.messages).flatMap(m => m.content)
         .find(c => c.type === 'tool_result' && c.tool_use_id === 'mock-call-1')
-      const cli = operation === 'headless'
-      const server = spawn(bin, cli ? headless : web, {
+      const options = [...(cli ? headless : web)]
+      // Общие флаги dsh должны предшествовать аргументам веб-профиля.
+      if (mcp) options.splice(cli ? options.length : options.indexOf('--no-open'), 0, '--patch', '${mcpPatch}')
+      if (cli) options.push('test')
+      const server = spawn(bin, options, {
         cwd: dir, stdio: cli ? 'ignore' : ['ignore', 'pipe', 'pipe'],
         env: { ...process.env, HOME: dir, DSH_HOME: home, DEEPSEEK_BASE_URL: mock.baseURL },
       })
@@ -101,10 +133,16 @@ let
         if (cli) {
           stage = 'headless exit'
           assert.deepEqual(await exited, [0, null])
-          stage = 'missing headless denial'
+          stage = 'headless tool result'
           const reply = result()
+          unchanged()
+          if (hover) {
+            assert(reply && !reply.is_error && outputOf(reply).includes('def marker'))
+            return
+          }
+          stage = 'missing headless denial'
           assert.equal(reply?.is_error, true)
-          assert(outputOf(reply).includes('tool "bash" requires approval, but no approval channel is available'))
+          assert(outputOf(reply).includes('tool "' + tool + '" requires approval, but no approval channel is available'))
           assert(!outputOf(reply).includes(tag))
           return
         }
@@ -163,7 +201,7 @@ let
           await panel.waitFor()
           const key = await panel.getAttribute('data-approval-key')
           assert(key && (await panel.textContent()).includes(expected))
-          assert(!existsSync(file))
+          unchanged()
           assert(!result())
           await panel.getByRole('button', { name: answer, exact: true }).click()
           // Следующий запрос может сразу занять место предыдущего.
@@ -171,13 +209,23 @@ let
             .some(el => el.getAttribute('data-approval-key') === old), key)
         }
         if (tool === 'bash') await approve('command approval', input.command, read ? decision : 'Allow once')
-        if (!read && decision) await approve('write permission', input.justification, decision)
+        if (mcp) await approve('MCP approval', tool, decision)
+        else if (!read && decision) await approve('write permission', input.justification, decision)
         stage = 'idle'
         assert.equal(await wait(), 'idle')
         stage = 'missing tool result'
         const reply = result()
         assert(reply)
-        if (read) {
+        if (mcp) {
+          stage = 'MCP edit result'
+          if (decision === 'Allow once') {
+            assert(!reply.is_error)
+            assert.equal(readFileSync(file, 'utf8'), 'answer = 42\n')
+          } else {
+            unchanged()
+            assert(reply.is_error && outputOf(reply).includes('the user rejected tool "' + tool + '"'))
+          }
+        } else if (read) {
           stage = 'unexpected read result'
           assert.equal(!reply.is_error, decision === 'Allow once')
           assert.equal(outputOf(reply).includes(tag), decision === 'Allow once')
@@ -228,19 +276,27 @@ let
       sandbox => [sandbox, { sandbox, approval: sandbox === 'danger-full-access' ? 'never' : 'ask' }]))
     const full = JSON.stringify([{ id: 'permission', config: { presets, defaultPreset: 'danger-full-access' } }])
     for (const saved of [null, full]) {
-      for (const operation of ['write', 'bash', 'read', 'headless']) {
-        if (saved && operation === 'headless') continue
-        const decisions = operation === 'headless' ? [null] : operation === 'read'
+      for (const operation of ['edit', 'edit-headless', 'hover', 'write', 'bash', 'read', 'headless']) {
+        const cli = operation === 'hover' || operation.endsWith('headless')
+        if (saved && cli) continue
+        const decisions = cli ? [null] : operation === 'read' || operation === 'edit'
           ? ['Reject', 'Allow once'] : [null, 'Reject', 'Allow once']
         for (const decision of decisions) {
           const label = [saved ? 'saved' : 'fresh', operation, decision ?? 'no escalation'].join(' ')
+          const started = Date.now()
+          const timer = setTimeout(() => {
+            console.error('TIMEOUT', label, stage)
+            process.exit(1)
+          }, 150000)
           try {
-            await check(operation, decision, saved)
-            console.log('PASS', label)
+            await check(operation, decision, saved, cli)
+            console.log('PASS', label, Date.now() - started, 'ms')
           } catch {
             // URL, cookie и содержимое запросов в журнал сборки не попадают.
             console.error('FAIL', label, stage)
             process.exit(1)
+          } finally {
+            clearTimeout(timer)
           }
         }
       }
@@ -268,7 +324,7 @@ pkgs.testers.runNixOSTest {
     print(machine.succeed(
         "systemd-run --quiet --pipe --wait --property=PrivateNetwork=yes "
         "--uid=tester --working-directory=/home/tester ${check}",
-        timeout=timedelta(minutes=7),
+        timeout=timedelta(minutes=32),
     ))
   '';
 }

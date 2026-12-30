@@ -17,8 +17,9 @@
 #   autonomous → danger-full-access: одобрения не запрашиваются, внутренняя песочница
 #                dsh не нужна — границу даёт песочница лаунчера (AI-SBX-8);
 #   controlled → read-only: workspace-write разрешал запись в проект без вопроса.
-#                На каждую команду Bash нужно согласие, на расширение прав —
-#                отдельное разрешение (AI-A12, tests/dsh-controlled.nix).
+#                Каждая команда Bash и вызов MCP требуют согласия, кроме чтения
+#                символов и диагностики локальных LSP. Расширение прав требует
+#                отдельного разрешения (AI-A12, tests/dsh-controlled.nix).
 #                ПРОВЕРИТЬ на машине в новой сессии после применения поколения.
 {
   lib,
@@ -28,15 +29,20 @@
   webPortBase,
 }:
 let
-  # Read Only ограничивает запись, но сам по себе допускает команды чтения.
+  # Read Only допускает команды чтения и не ограничивает запись через MCP.
   # Штатный ask привязан к конкретному вызову. Без канала ответа dsh отказывает.
   # Не подменяем другие решения и не выдаём права на запись этим подтверждением.
-  confirmBash = writeText "dsh-confirm-bash.mjs" ''
+  confirmTools = writeText "dsh-confirm-tools.mjs" ''
+    const localRead = /^mcp__lsp-(python|cpp|rust)__(definition|references|hover|diagnostics)$/
     export function apply(ctx) {
       ctx.on('tools/pre-execute', async (exec, next) => {
         const prior = await next()
-        if (exec.name !== 'bash' || prior.kind !== 'allow') return prior
-        return { kind: 'ask', reason: 'Confirm the Bash command' }
+        if (prior.kind !== 'allow') return prior
+        if (exec.name === 'bash') return { kind: 'ask', reason: 'Confirm the Bash command' }
+        if (exec.name.startsWith('mcp__') && !localRead.test(exec.name)) {
+          return { kind: 'ask', reason: 'Confirm MCP tool ' + exec.name }
+        }
+        return prior
       })
     }
   '';
@@ -53,8 +59,8 @@ let
           workspace-write: { sandbox: workspace-write, approval: ask }
           danger-full-access: { sandbox: danger-full-access, approval: never }
     - insert:
-        - id: confirm-bash
-          name: "${confirmBash}"
+        - id: confirm-tools
+          name: "${confirmTools}"
   '';
 in
 {
