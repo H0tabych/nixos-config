@@ -146,7 +146,7 @@ let
           assert(!outputOf(reply).includes(tag))
           return
         }
-        stage = 'start'
+        stage = 'server URL'
         const url = await new Promise((resolve, reject) => {
           for (const stream of [server.stdout, server.stderr]) {
             createInterface({ input: stream }).on('line', line => {
@@ -157,16 +157,22 @@ let
           server.once('error', reject)
           server.once('exit', () => reject(new Error()))
         })
+        stage = 'browser page'
         page = await browser.newPage({ locale: 'en-US', viewport: { width: 1680, height: 1000 } })
-        page.setDefaultTimeout(15000)
+        page.setDefaultTimeout(60000)
         // Увидев offline, dsh останавливает даже локальный
         // канал подтверждений. Сообщаем браузеру состояние обычного сеанса хоста.
         await page.addInitScript(() => {
           Object.defineProperty(navigator, 'onLine', { get: () => true })
         })
-        await page.goto(url)
-        stage = 'workspace'
+        // В общей ВМ загрузка ресурсов может занять дольше 15 с. После
+        // ответа сервера признак готовности — доступная кнопка Continue.
+        stage = 'navigation'
+        const response = await page.goto(url, { waitUntil: 'commit' })
+        assert(response?.ok())
+        stage = 'welcome'
         await page.getByRole('button', { name: 'Continue', exact: true }).click()
+        stage = 'workspace'
         await page.getByRole('button', { name: 'Add workspace', exact: true }).click()
         const dialog = page.getByRole('dialog', { name: 'Select Workspace Directory' })
         // Домашний каталог этого экземпляра dsh — одноразовый проект.
@@ -189,7 +195,7 @@ let
             method: 'POST', headers: { 'content-type': 'application/json' },
             body: JSON.stringify({
               type: 'client-request', rpcId: crypto.randomUUID(), method: 'session/wait',
-              payload: { args: { request: { sessionId, timeoutMs: 15000 } } },
+              payload: { args: { request: { sessionId, timeoutMs: 60000 } } },
             }),
           })
           return (await response.json()).result.value.reason
@@ -287,13 +293,13 @@ let
           const timer = setTimeout(() => {
             console.error('TIMEOUT', label, stage)
             process.exit(1)
-          }, 150000)
+          }, 240000)
           try {
             await check(operation, decision, saved, cli)
             console.log('PASS', label, Date.now() - started, 'ms')
-          } catch {
+          } catch (error) {
             // URL, cookie и содержимое запросов в журнал сборки не попадают.
-            console.error('FAIL', label, stage)
+            console.error(error?.name === 'TimeoutError' ? 'TIMEOUT' : 'FAIL', label, stage, Date.now() - started, 'ms')
             process.exit(1)
           } finally {
             clearTimeout(timer)
