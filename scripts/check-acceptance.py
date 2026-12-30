@@ -27,17 +27,18 @@ host = session.host
 STARTING = "7d4958e842da4a758f6c1cdc7b36dcc5"
 SUCCESS = "7ad2d189f7e94e70a38c781354912448"
 FAILED = "be02cf6855d2428ba40df7e9d022f03d"
+COREDUMP = "fc2e22bc6ee647b6b90729ab34a250b1"
 XRAY = "tunnel-xray.service"
 ROUTE = Path("/run/tunnel/route")
 IP_URL = "https://api.ipify.org"
 DOWNLOAD = "https://speed.cloudflare.com/__down?bytes="
 
 
-def events(*filters, system=True):
+def events(*filters, system=True, fields="MESSAGE_ID,_BOOT_ID"):
     # journalctl сам отбирает записи. Не запрашиваем MESSAGE, COREDUMP или командную строку.
     scope = ["--system"] if system else []
     rows = host.run("journalctl", *scope, "--since=-45days", "-q", "--no-pager", "-n", "500",
-                    "-o", "json", "--output-fields=MESSAGE_ID,_BOOT_ID", *filters, empty_ok=True)
+                    "-o", "json", "--output-fields=" + fields, *filters, empty_ok=True)
     return [json.loads(row) for row in rows.splitlines()]
 
 
@@ -57,15 +58,39 @@ def history(unit, boot_id):
 
 
 def crashes(boot_id):
-    # Запись о падении процесса сеанса может лежать в пользовательском журнале.
-    # Не ограничиваем выборку --system и не полагаемся на SYSLOG_IDENTIFIER.
-    rows = events("COREDUMP_COMM=gvfsd-fuse", system=False)
-    if not rows:
-        # Имя процесса в заголовке дампа может отличаться от COREDUMP_COMM.
-        rows = events("MESSAGE_ID=fc2e22bc6ee647b6b90729ab34a250b1", "--grep=gvfsd-fuse", system=False)
-    count = sum(row["_BOOT_ID"] == boot_id for row in rows)
-    return ("WARN" if rows else "PASS"), {"this_boot": count, "previous_boots": len(rows) - count,
-                                          "limit_reached": len(rows) == 500}
+    # События сеанса видны в объединённом журнале. Учитываем владельца
+    # упавшего процесса, а не UID службы, которая записала событие.
+    uid = str(os.getuid())
+    rows = events("MESSAGE_ID=" + COREDUMP, "COREDUMP_UID=" + uid, system=False,
+                  fields="MESSAGE_ID,_BOOT_ID,COREDUMP_UID,COREDUMP_COMM,COREDUMP_EXE,COREDUMP_SIGNAL")
+    # В NixOS gvfsd-fuse запускает .gvfsd-fuse-wrapped. Имя потока может
+    # быть усечено. Пути, идентификаторы и текст стека не попадают в отчёт.
+    wrapped = ".gvfsd-fuse-wrapped"
+    matched = []
+    wrapped_count = uncertain = 0
+    for row in rows:
+        if row.get("MESSAGE_ID") != COREDUMP or row.get("COREDUMP_UID") != uid:
+            continue
+        exe = row.get("COREDUMP_EXE")
+        name = os.path.basename(exe) if isinstance(exe, str) else ""
+        comm = row.get("COREDUMP_COMM")
+        if name in ("gvfsd-fuse", wrapped) or comm == "gvfsd-fuse":
+            matched.append(row)
+            wrapped_count += name == wrapped
+        elif not name and comm == wrapped[:15]:
+            uncertain += 1
+    current = [row for row in matched if row["_BOOT_ID"] == boot_id]
+    stamps = [int(row["__MONOTONIC_TIMESTAMP"]) for row in current
+              if str(row.get("__MONOTONIC_TIMESTAMP", "")).isdigit()]
+    limit = len(rows) == 500
+    return ("WARN" if matched or limit or uncertain else "PASS"), {
+        "this_boot": len(current), "previous_boots": len(matched) - len(current), "limit_reached": limit,
+        "wrapped": wrapped_count, "unconfirmed": uncertain,
+        "segv_this_boot": sum(row.get("COREDUMP_SIGNAL") == "11" for row in current),
+        "segv_previous_boots": sum(row["_BOOT_ID"] != boot_id and row.get("COREDUMP_SIGNAL") == "11"
+                                   for row in matched),
+        "last_record_uptime_s": max(stamps) // 1_000_000 if stamps else None,
+    }
 
 
 def gvfs():
@@ -429,8 +454,18 @@ def collect(mode, path):
         if mode != "live" or item["status"] != "PASS":
             print(item["status"], label, item.get("reason", ""))
     print(path)
-    states = {item["status"] for item in checks.values()}
-    return 1 if "FAIL" in states else 0 if states == {"PASS"} else 2
+    return summary(checks)
+
+
+def summary(checks):
+    states = [item["status"] for item in checks.values()]
+    print("Итого", ", ".join(f"{states.count(s)} {s}" for s in ("PASS", "FAIL", "WARN", "SKIP")))
+    if "FAIL" in states:
+        return 1
+    if states and all(s == "PASS" for s in states):
+        return 0
+    print("Код 2 — проверка неполная. См. WARN и SKIP в отчёте.")
+    return 2
 
 
 def main():
@@ -473,8 +508,39 @@ def self_test():
         run.return_value = event(SUCCESS)
         assert history("fstrim", "current") == ("PASS", {"completed": 1, "failed": 0,
                                                        "limit_reached": False, "latest_this_boot": False})
-        assert crashes("current")[1]["previous_boots"] == 1
-        assert "--system" not in run.call_args.args and "COREDUMP_COMM=gvfsd-fuse" in run.call_args.args
+        # Предыдущая фикстура — успешное завершение задания, не падение GVfs.
+        assert crashes("current")[0] == "PASS"
+        uid = str(os.getuid())
+        args = run.call_args.args
+        assert "--system" not in args and "MESSAGE_ID=" + COREDUMP in args and "COREDUMP_UID=" + uid in args
+        fields = next(arg for arg in args if arg.startswith("--output-fields=")).split("=")[1].split(",")
+        assert not {"MESSAGE", "COREDUMP", "COREDUMP_CMDLINE"}.intersection(fields)
+        crash = {"_BOOT_ID": "current", "MESSAGE_ID": COREDUMP, "COREDUMP_UID": uid,
+                 "COREDUMP_COMM": "gvfsd-fuse", "COREDUMP_SIGNAL": "11", "__MONOTONIC_TIMESTAMP": "23456789"}
+        run.return_value = "\n".join(json.dumps(row) for row in [
+            crash, {**crash, "_BOOT_ID": "previous", "__MONOTONIC_TIMESTAMP": "90000000"},
+            {**crash, "COREDUMP_COMM": "thread", "COREDUMP_EXE": "/private/gvfsd-fuse",
+             "__MONOTONIC_TIMESTAMP": "6000000", "COREDUMP_SIGNAL": "6"},
+            {**crash, "COREDUMP_COMM": ".gvfsd-fuse-wra", "COREDUMP_EXE": "/libexec/.gvfsd-fuse-wrapped"},
+            {**crash, "COREDUMP_COMM": ".gvfsd-fuse-wra", "COREDUMP_EXE": "/libexec/.gvfsd-fuse-wrapped-other"},
+            {**crash, "COREDUMP_COMM": "other", "COREDUMP_EXE": [255]},
+            {**crash, "COREDUMP_COMM": "other", "COREDUMP_EXE": "/private/not-gvfsd-fuse",
+             "MESSAGE": "gvfsd-fuse"},
+            {**crash, "MESSAGE_ID": SUCCESS}, {**crash, "COREDUMP_UID": "other"},
+        ])
+        assert crashes("current") == ("WARN", {"this_boot": 3, "previous_boots": 1, "limit_reached": False,
+                                               "wrapped": 1, "unconfirmed": 0,
+                                               "segv_this_boot": 2, "segv_previous_boots": 1,
+                                               "last_record_uptime_s": 23})
+        run.return_value = json.dumps({**crash, "COREDUMP_COMM": ".gvfsd-fuse-wra"})
+        status, metrics = crashes("current")
+        assert status == "WARN" and metrics["unconfirmed"] == 1 and metrics["this_boot"] == 0
+        run.return_value = json.dumps({**crash, "_BOOT_ID": "previous"})
+        status, metrics = crashes("current")
+        assert status == "WARN" and metrics["this_boot"] == 0 and metrics["last_record_uptime_s"] is None
+        run.return_value = "\n".join([json.dumps({**crash, "COREDUMP_COMM": "other"})] * 500)
+        status, metrics = crashes("current")
+        assert status == "WARN" and metrics["limit_reached"] and metrics["this_boot"] == 0
         run.return_value = ""
         missing = {}
         host.probe(missing, "gc", history, "nix-gc", "current")
@@ -483,6 +549,13 @@ def self_test():
             assert gvfs()[0] == "FAIL"
             run.side_effect = ["fuse.gvfsd-fuse", "directory"]
             assert gvfs()[0] == "PASS"
+
+    with patch("builtins.print") as output:
+        assert summary({"test": {"status": "PASS"}}) == 0
+        assert summary({"first": {"status": "FAIL"}, "second": {"status": "SKIP"}}) == 1
+        assert summary({"first": {"status": "WARN"}, "second": {"status": "SKIP"}}) == 2
+        assert "Код 2" in output.call_args.args[0]
+        assert summary({}) == 2
 
     def snapshot(name, inode=256):
         return SimpleNamespace(name=name, is_dir=lambda **kw: True,
